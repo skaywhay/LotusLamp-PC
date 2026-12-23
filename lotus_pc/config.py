@@ -41,6 +41,8 @@ CONFIG_PATH = _resolve_config_path()
 DEFAULT_CONFIG: dict[str, Any] = {
     "device_address": "",
     "device_name": "",
+    "protocol": "auto",
+    "color_order": "RGB",
     "power_variant": "standard",
     "last_color": [255, 80, 0],
     "brightness": 100,
@@ -57,10 +59,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "mode": "kick_flash",
         "sensitivity": 1.6,
         "reactivity": 0.65,
+        "source_kind": "device",
+        "target_exe": "",
         "device_index": None,
     },
     "auto_connect": True,
     "minimize_to_tray": True,
+    "check_updates": True,
 }
 
 

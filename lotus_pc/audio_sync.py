@@ -2,12 +2,20 @@ from __future__ import annotations
 
 from collections import deque
 import colorsys
+import ctypes
+from ctypes import wintypes
+import os
 import threading
 import time
 from typing import Callable
 
 import numpy as np
 import pyaudiowpatch as pyaudio
+
+try:
+    import proctap
+except Exception:
+    proctap = None  # type: ignore[assignment]
 
 AUDIO_MODES: dict[str, str] = {
     "kick_flash": "Ударный бит (Рекомендуется)",
@@ -16,6 +24,144 @@ AUDIO_MODES: dict[str, str] = {
     "spectrum": "Спектр RGB (Бас / Средние / Верха)",
     "club_strobe": "Клубный драйв (Кик + Хай-хэт)",
 }
+
+_EXCLUDED_EXES = {
+    "explorer.exe",
+    "textinputhost.exe",
+    "searchhost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "applicationframehost.exe",
+    "systemsettings.exe",
+    "lockapp.exe",
+    "nvidia overlay.exe",
+}
+
+
+def has_process_capture() -> bool:
+    return proctap is not None
+
+
+def _build_process_map() -> tuple[dict[int, int], dict[int, str]]:
+    """Map pid -> parent_pid and pid -> exe_name using CreateToolhelp32Snapshot."""
+    TH32CS_SNAPPROCESS = 0x00000002
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    parents: dict[int, int] = {}
+    names: dict[int, str] = {}
+    kernel32 = ctypes.windll.kernel32
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == wintypes.HANDLE(-1).value:
+        return parents, names
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                pid = int(entry.th32ProcessID)
+                parents[pid] = int(entry.th32ParentProcessID)
+                names[pid] = str(entry.szExeFile)
+                if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(snap)
+    return parents, names
+
+
+def _resolve_root_same_exe_pid(pid: int, parents: dict[int, int], names: dict[int, str]) -> int:
+    """Walk up parent PIDs while executable name matches (captures Chrome/Electron audio child tree)."""
+    target_exe = (names.get(pid) or "").lower()
+    if not target_exe:
+        return pid
+    cur = pid
+    seen = {cur}
+    while True:
+        parent = parents.get(cur, 0)
+        if not parent or parent in seen:
+            break
+        if (names.get(parent) or "").lower() != target_exe:
+            break
+        seen.add(parent)
+        cur = parent
+    return cur
+
+
+def list_audio_windows() -> list[dict]:
+    """List visible desktop application windows with their root process PIDs for per-app audio capture."""
+    if os.name != "nt":
+        return []
+
+    own_pid = os.getpid()
+    parents, names = _build_process_map()
+    user32 = ctypes.windll.user32
+
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    found_by_root: dict[int, dict] = {}
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if not title:
+            return True
+
+        pid_val = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+        pid = int(pid_val.value)
+        if not pid or pid == own_pid:
+            return True
+
+        exe = names.get(pid, "")
+        exe_lower = exe.lower()
+        if not exe or exe_lower in _EXCLUDED_EXES or exe_lower == "lotuslampx.exe":
+            return True
+
+        root_pid = _resolve_root_same_exe_pid(pid, parents, names)
+        if root_pid == own_pid:
+            return True
+
+        short_title = title if len(title) <= 38 else title[:37] + "…"
+        app_stem = exe[:-4] if exe_lower.endswith(".exe") else exe
+        if app_stem.lower() in short_title.lower():
+            label = short_title
+        else:
+            label = f"{app_stem} — {short_title}"
+
+        if root_pid not in found_by_root:
+            found_by_root[root_pid] = {
+                "pid": root_pid,
+                "exe": exe,
+                "title": title,
+                "label": label,
+            }
+        return True
+
+    try:
+        user32.EnumWindows(WNDENUMPROC(_callback), 0)
+    except Exception:
+        return []
+
+    result = list(found_by_root.values())
+    result.sort(key=lambda item: item["label"].lower())
+    return result
 
 
 def get_default_loopback_name() -> str | None:
@@ -191,7 +337,6 @@ class AudioDSP:
         if hat_triggered:
             self._hat_flash = 1.0
 
-        # Crispness decay scaled by chunk duration (skip decay on the exact trigger chunk so peaks hit 100%)
         step_scale = self.chunk / 512.0
         if not is_beat:
             flash_decay = (0.93 - 0.15 * react) ** step_scale
@@ -208,7 +353,7 @@ class AudioDSP:
             n_bass = n_mid = n_treble = level = 0.0
             target = np.zeros(3, dtype=np.float32)
         else:
-            gamma = 1.7 + 0.7 * react  # 1.84 .. 2.40 perceptual contrast curve
+            gamma = 1.7 + 0.7 * react
             mode = self.mode
 
             if mode == "kick_flash":
@@ -232,17 +377,14 @@ class AudioDSP:
                 target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
 
             elif mode == "spectrum":
-                # Keep colors saturated by applying gamma per band before mixing
                 rv = (n_bass ** gamma) * 255.0
                 gv = (n_mid ** gamma) * 255.0
                 bv = (n_treble ** gamma) * 255.0
-                # Suppress common white floor so bands look vivid instead of pastel
                 floor_w = min(rv, gv, bv) * 0.55
                 target = np.array([rv - floor_w, gv - floor_w, bv - floor_w], dtype=np.float32)
 
             else:  # club_strobe
                 if self._hat_flash > 0.65 and self._beat_flash < 0.45:
-                    # Crisp electric cyan-white hi-hat accent
                     val = float(np.clip(self._hat_flash ** 1.6, 0.0, 1.0))
                     target = np.array([150.0 * val, 235.0 * val, 255.0 * val], dtype=np.float32)
                 else:
@@ -250,7 +392,6 @@ class AudioDSP:
                     r, g, b = colorsys.hsv_to_rgb(self._beat_hue, 1.0, val)
                     target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
 
-        # Very fast attack (near-instant on beats), reactivity-tuned smooth decay
         rising = target.max() > self._smooth_rgb.max()
         if is_beat and rising:
             attack_alpha = 0.96
@@ -269,7 +410,7 @@ class AudioDSP:
 
 
 class AudioSyncWorker(threading.Thread):
-    """Captures Windows WASAPI system loopback audio and drives LED strip colors."""
+    """Captures either a single Windows app (WASAPI Process Loopback) or system loopback audio."""
 
     TARGET_FPS = 25.0
 
@@ -283,6 +424,7 @@ class AudioSyncWorker(threading.Thread):
         sensitivity: float = 1.6,
         reactivity: float = 0.65,
         device_index: int | None = None,
+        target_pid: int | None = None,
     ) -> None:
         super().__init__(name="AudioSyncWorker", daemon=True)
         self._on_color = on_color
@@ -296,6 +438,7 @@ class AudioSyncWorker(threading.Thread):
         self._sensitivity = max(0.3, min(4.0, float(sensitivity)))
         self._reactivity = max(0.2, min(1.0, float(reactivity)))
         self._device_index = device_index
+        self._target_pid = target_pid
 
     def update_settings(
         self,
@@ -314,6 +457,124 @@ class AudioSyncWorker(threading.Thread):
     def stop(self) -> None:
         self._stop_event.set()
 
+    def run(self) -> None:
+        if self._target_pid is not None:
+            self._run_process_loopback(self._target_pid)
+        else:
+            self._run_device_loopback()
+
+    def _run_process_loopback(self, target_pid: int) -> None:
+        if proctap is None:
+            if self._on_error:
+                self._on_error("Модуль захвата окна (proc-tap) не установлен.")
+            return
+
+        chunk_size = 512
+        with self._lock:
+            dsp = AudioDSP(
+                sample_rate=48000,
+                chunk=chunk_size,
+                mode=self._mode,
+                sensitivity=self._sensitivity,
+                reactivity=self._reactivity,
+            )
+
+        pcm_lock = threading.Lock()
+        pcm_queue: deque[np.ndarray] = deque(maxlen=64)
+
+        def _on_data(pcm_bytes: bytes, _num_frames: int) -> None:
+            if self._stop_event.is_set() or not pcm_bytes:
+                return
+            arr = np.frombuffer(pcm_bytes, dtype=np.float32)
+            if arr.size >= 2:
+                # ProcTap returns 48kHz stereo float32
+                frames = arr.size // 2
+                mono = arr[: frames * 2].reshape(frames, 2).mean(axis=1)
+                with pcm_lock:
+                    pcm_queue.append(mono)
+
+        capture = None
+        try:
+            capture = proctap.ProcessAudioCapture(pid=int(target_pid), on_data=_on_data)
+            capture.start()
+
+            min_interval = 1.0 / self.TARGET_FPS
+            last_emit_ts = 0.0
+            last_audio_ts = time.monotonic()
+            pending_beat = False
+            peak_rgb = (0, 0, 0)
+            peak_lum = -1
+            peak_level = 0.0
+            peak_bands = (0.0, 0.0, 0.0)
+            remainder = np.empty(0, dtype=np.float32)
+            silence_chunk = np.zeros(chunk_size, dtype=np.float32)
+
+            while not self._stop_event.is_set():
+                chunks_batch: list[np.ndarray] = []
+                with pcm_lock:
+                    while pcm_queue:
+                        chunks_batch.append(pcm_queue.popleft())
+
+                now = time.monotonic()
+                if chunks_batch:
+                    last_audio_ts = now
+                    merged = np.concatenate([remainder, *chunks_batch]) if remainder.size else np.concatenate(chunks_batch)
+                    offset = 0
+                    total = merged.size
+                    while offset + chunk_size <= total:
+                        seg = merged[offset : offset + chunk_size]
+                        offset += chunk_size
+                        with self._lock:
+                            dsp.update_params(
+                                mode=self._mode,
+                                sensitivity=self._sensitivity,
+                                reactivity=self._reactivity,
+                            )
+                        rgb, level, bands, is_beat = dsp.process_chunk(seg, now=now)
+                        lum = max(rgb)
+                        if is_beat:
+                            pending_beat = True
+                        if lum >= peak_lum or (pending_beat and is_beat):
+                            peak_rgb = rgb
+                            peak_lum = lum
+                        peak_level = max(peak_level, level)
+                        peak_bands = (
+                            max(peak_bands[0], bands[0]),
+                            max(peak_bands[1], bands[1]),
+                            max(peak_bands[2], bands[2]),
+                        )
+                    remainder = merged[offset:]
+                elif (now - last_audio_ts) > 0.12:
+                    # Feed silence smoothly when target app is paused/quiet
+                    rgb, level, bands, is_beat = dsp.process_chunk(silence_chunk, now=now)
+                    peak_rgb = rgb
+                    peak_lum = max(rgb)
+                    peak_level = level
+                    peak_bands = bands
+
+                if now - last_emit_ts >= min_interval and peak_lum >= 0:
+                    last_emit_ts = now
+                    if self._on_level:
+                        self._on_level(peak_level)
+                    if self._on_bands:
+                        self._on_bands(peak_bands[0], peak_bands[1], peak_bands[2], pending_beat)
+                    self._on_color(*peak_rgb)
+                    pending_beat = False
+                    peak_lum = -1
+                    peak_level = 0.0
+                    peak_bands = (0.0, 0.0, 0.0)
+
+                self._stop_event.wait(0.012)
+        except Exception as exc:
+            if self._on_error:
+                self._on_error(f"Ошибка захвата окна (PID {target_pid}): {exc}")
+        finally:
+            if capture is not None:
+                try:
+                    capture.stop()
+                except Exception:
+                    pass
+
     def _open_loopback_stream(self, p: pyaudio.PyAudio):
         if self._device_index is not None:
             try:
@@ -326,7 +587,6 @@ class AudioSyncWorker(threading.Thread):
         sample_rate = int(loopback["defaultSampleRate"])
         channels = max(1, int(loopback["maxInputChannels"]))
 
-        # Try 512 frames (~10.6 ms) first, fall back to 1024 if driver rejects 512
         for chunk in (512, 1024):
             try:
                 stream = p.open(
@@ -342,7 +602,7 @@ class AudioSyncWorker(threading.Thread):
                 if chunk == 1024:
                     raise
 
-    def run(self) -> None:
+    def _run_device_loopback(self) -> None:
         p = pyaudio.PyAudio()
         stream = None
         try:
@@ -389,11 +649,10 @@ class AudioSyncWorker(threading.Thread):
                 now = time.monotonic()
                 rgb, level, bands, is_beat = dsp.process_chunk(samples, now=now)
 
-                # Hold transient beat peaks between BLE emission ticks so no beat is ever dropped
                 lum = max(rgb)
                 if is_beat:
                     pending_beat = True
-                if lum >= peak_lum or pending_beat and is_beat:
+                if lum >= peak_lum or (pending_beat and is_beat):
                     peak_rgb = rgb
                     peak_lum = lum
                 peak_level = max(peak_level, level)

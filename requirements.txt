@@ -4,3 +4,4 @@ mss>=9.0.1
 numpy>=1.26.0
 pyaudiowpatch>=0.2.12.6
 pynput>=1.7.7
+proc-tap>=1.1.0

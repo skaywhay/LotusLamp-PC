@@ -14,8 +14,23 @@ PREFERRED_CHAR_UUIDS = (
     "0000ae01-0000-1000-8000-00805f9b34fb",
     "0000ffe1-0000-1000-8000-00805f9b34fb",
 )
-PREFERRED_SERVICE_HINTS = ("0000fff0", "0000ae00", "0000ffe0")
-LIKELY_NAME_TOKENS = ("MELK", "ELK-", "ELK_", "LOTUS", "LED", "QHM", "TRIONES", "BLEDOM", "BLEDOB")
+PREFERRED_SERVICE_HINTS = ("0000fff0", "00002022", "0000ae00", "0000ffe0")
+MR_STAR_SERVICE_UUID = "00002022-0000-1000-8000-00805f9b34fb"
+LIKELY_NAME_TOKENS = (
+    "MELK",
+    "ELK-",
+    "ELK_",
+    "LOTUS",
+    "GATT--DEMO",
+    "MR-",
+    "MR_",
+    "MR STAR",
+    "LED",
+    "QHM",
+    "TRIONES",
+    "BLEDOM",
+    "BLEDOB",
+)
 
 
 def is_likely_strip_name(name: str) -> bool:
@@ -26,10 +41,10 @@ def is_likely_strip_name(name: str) -> bool:
 def _format_ble_error(exc: Exception, name: str) -> str:
     text = str(exc).lower()
     if "not found" in text or "unreachable" in text or "no device" in text:
-        reason = "лента не найдена в эфире (проверьте питание или закройте LotusLamp X на телефоне)"
+        reason = "лента не найдена в эфире (проверьте питание или закройте приложение на телефоне)"
     elif "timeout" in text or isinstance(exc, asyncio.TimeoutError):
         reason = "таймаут ответа Bluetooth (возможно, лента занята телефоном)"
-    elif "radio" in text or "turned off" in text or "bluetooth" in text and "off" in text:
+    elif "radio" in text or "turned off" in text or ("bluetooth" in text and "off" in text):
         reason = "Bluetooth на ПК выключен или недоступен"
     else:
         reason = str(exc) or exc.__class__.__name__
@@ -37,9 +52,9 @@ def _format_ble_error(exc: Exception, name: str) -> str:
 
 
 class BLEController:
-    """Thread-safe BLE controller running an asyncio loop on a background daemon thread."""
+    """Thread-safe BLE controller supporting LotusLamp X (ELK/MELK) and MR. Star (GATT--DEMO)."""
 
-    MIN_COLOR_INTERVAL = 0.04  # 40 ms throttle (25 Hz) — stable on ELK-BLEDOM chips
+    MIN_COLOR_INTERVAL = 0.04  # 40 ms throttle (25 Hz)
     MAX_WRITE_FAILS = 3
 
     def __init__(
@@ -47,10 +62,19 @@ class BLEController:
         on_status: Callable[[bool, str], None] | None = None,
         on_devices: Callable[[list[dict]], None] | None = None,
         on_error: Callable[[str], None] | None = None,
+        on_protocol: Callable[[str], None] | None = None,
+        protocol_mode: str = "auto",
+        color_order: str = "RGB",
     ) -> None:
         self._on_status = on_status
         self._on_devices = on_devices
         self._on_error = on_error
+        self._on_protocol = on_protocol
+
+        self._protocol_mode: str = protocol_mode if protocol_mode in ("auto", "lotus", "mr_star") else "auto"
+        self._active_protocol: str = "mr_star" if self._protocol_mode == "mr_star" else "lotus"
+        self._color_order: str = color_order.upper() if color_order and color_order.upper() in protocol.COLOR_ORDERS else "RGB"
+        self._last_mr_star_br: int | None = None
 
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, name="BLELoop", daemon=True)
@@ -105,9 +129,58 @@ class BLEController:
             except Exception:
                 pass
 
+    def _emit_protocol(self, proto: str) -> None:
+        if self._on_protocol:
+            try:
+                self._on_protocol(proto)
+            except Exception:
+                pass
+
     @property
     def is_connected(self) -> bool:
         return bool(self._client and self._client.is_connected and self._write_uuid)
+
+    @property
+    def active_protocol(self) -> str:
+        return self._active_protocol
+
+    def set_protocol_mode(self, mode: str) -> None:
+        if mode not in ("auto", "lotus", "mr_star"):
+            return
+        self._protocol_mode = mode
+        if mode in ("lotus", "mr_star"):
+            self._active_protocol = mode
+            self._last_mr_star_br = None
+            self._emit_protocol(mode)
+        elif self._client is not None and self._client.is_connected:
+            detected = self._detect_protocol(self._client, self._target_name)
+            self._active_protocol = detected
+            self._last_mr_star_br = None
+            self._emit_protocol(detected)
+
+    def set_color_order(self, order: str) -> None:
+        key = (order or "RGB").upper()
+        if key not in protocol.COLOR_ORDERS:
+            return
+        self._color_order = key
+        with self._color_lock:
+            last = self._last_sent_color
+        if last is not None and self.is_connected:
+            self.set_color(*last, force=True)
+
+    def _detect_protocol(self, client: BleakClient, name: str) -> str:
+        if self._protocol_mode in ("lotus", "mr_star"):
+            return self._protocol_mode
+        try:
+            for svc in client.services:
+                if svc.uuid.lower() == MR_STAR_SERVICE_UUID:
+                    return "mr_star"
+        except Exception:
+            pass
+        upper = (name or "").upper()
+        if "GATT--DEMO" in upper or "MR STAR" in upper or upper.startswith("MR-") or upper.startswith("MR_"):
+            return "mr_star"
+        return "lotus"
 
     def scan(self, timeout: float = 5.0) -> None:
         asyncio.run_coroutine_threadsafe(self._scan_async(timeout), self._loop)
@@ -133,19 +206,32 @@ class BLEController:
         asyncio.run_coroutine_threadsafe(self._write_raw(data), self._loop)
 
     def set_power(self, on: bool, variant: str = "standard") -> None:
-        self.send_command(protocol.cmd_power(on, variant))
+        if self._active_protocol == "mr_star":
+            self.send_command(protocol.mr_star_power(on))
+        else:
+            self.send_command(protocol.cmd_power(on, variant))
 
     def set_brightness(self, percent: int) -> None:
-        self.send_command(protocol.cmd_brightness(percent))
+        if self._active_protocol == "mr_star":
+            self._last_mr_star_br = max(0, min(100, int(percent)))
+            self.send_command(protocol.mr_star_brightness(percent))
+        else:
+            self.send_command(protocol.cmd_brightness(percent))
 
     def set_effect(self, mode_id: int) -> None:
         with self._color_lock:
             self._pending_color = None
             self._last_sent_color = None
-        self.send_command(protocol.cmd_effect(mode_id))
+        if self._active_protocol == "mr_star":
+            self.send_command(protocol.mr_star_effect(mode_id))
+        else:
+            self.send_command(protocol.cmd_effect(mode_id))
 
     def set_speed(self, percent: int) -> None:
-        self.send_command(protocol.cmd_speed(percent))
+        if self._active_protocol == "mr_star":
+            self.send_command(protocol.mr_star_speed(percent))
+        else:
+            self.send_command(protocol.cmd_speed(percent))
 
     def set_color(self, r: int, g: int, b: int, force: bool = False) -> None:
         rgb = (max(0, min(255, int(r))), max(0, min(255, int(g))), max(0, min(255, int(b))))
@@ -198,7 +284,8 @@ class BLEController:
                 for addr, (dev, adv) in discovered.items():
                     name = (dev.name or (adv.local_name if adv else "") or "").strip()
                     rssi = adv.rssi if adv and adv.rssi is not None else -100
-                    likely = is_likely_strip_name(name)
+                    adv_uuids = [u.lower() for u in (adv.service_uuids or [])] if adv else []
+                    likely = is_likely_strip_name(name) or (MR_STAR_SERVICE_UUID in adv_uuids)
                     if name or likely:
                         devices.append({
                             "address": addr,
@@ -209,7 +296,8 @@ class BLEController:
                 devices.sort(key=lambda d: (not d["likely"], -d["rssi"], d["name"]))
                 self._emit_devices(devices)
                 if self.is_connected:
-                    self._emit_status(True, f"Подключено: {self._target_name}")
+                    proto_tag = "MR. Star" if self._active_protocol == "mr_star" else "Lotus"
+                    self._emit_status(True, f"Подключено: {self._target_name} ({proto_tag})")
                 else:
                     self._emit_status(False, f"Найдено устройств: {len(devices)}")
             except Exception as exc:
@@ -326,7 +414,6 @@ class BLEController:
             had_client = self._client is not None
             await self._disconnect_async(silent=True)
             if had_client:
-                # Give ELK-BLEDOM chips a short window to resume BLE advertising
                 await asyncio.sleep(0.45)
 
             max_attempts = 1 if is_retry else 3
@@ -370,8 +457,14 @@ class BLEController:
                     self._write_with_response = use_resp
                     self._write_fail_count = 0
                     self._last_sent_color = None
-                    short_uuid = char_uuid.split("-")[0][-4:].upper()
-                    self._emit_status(True, f"Подключено: {name} ({short_uuid})")
+                    self._last_mr_star_br = None
+
+                    detected = self._detect_protocol(client, name)
+                    self._active_protocol = detected
+                    self._emit_protocol(detected)
+
+                    proto_tag = "MR. Star" if detected == "mr_star" else "Lotus"
+                    self._emit_status(True, f"Подключено: {name} ({proto_tag})")
                     return True
                 except Exception as exc:
                     last_exc = exc
@@ -400,6 +493,7 @@ class BLEController:
         self._client = None
         self._write_uuid = None
         self._write_fail_count = 0
+        self._last_mr_star_br = None
         if client is not None:
             try:
                 if client.is_connected:
@@ -455,6 +549,15 @@ class BLEController:
                             self._pending_color = None
 
                 if self.is_connected:
-                    await self._write_raw(protocol.cmd_color(*rgb))
+                    out_rgb = protocol.remap_rgb(*rgb, self._color_order)
+                    if self._active_protocol == "mr_star":
+                        color_pkt, val_pct = protocol.mr_star_color(*out_rgb)
+                        await self._write_raw(color_pkt)
+                        if self._last_mr_star_br is None or abs(val_pct - self._last_mr_star_br) >= 2:
+                            await asyncio.sleep(0.015)
+                            await self._write_raw(protocol.mr_star_brightness(val_pct))
+                            self._last_mr_star_br = val_pct
+                    else:
+                        await self._write_raw(protocol.cmd_color(*out_rgb))
                     self._last_sent_color = rgb
                     self._last_color_ts = time.monotonic()

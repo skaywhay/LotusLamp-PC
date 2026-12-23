@@ -9,9 +9,10 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# PyInstaller build artifacts
+# PyInstaller & installer build artifacts
 build/
 dist/
+release/
 *.spec
 
 # Local shortcuts & personal config (contains device MAC address)
