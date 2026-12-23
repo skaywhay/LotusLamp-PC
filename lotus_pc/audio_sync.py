@@ -31,7 +31,6 @@ _EXCLUDED_EXES = {
     "searchhost.exe",
     "shellexperiencehost.exe",
     "startmenuexperiencehost.exe",
-    "applicationframehost.exe",
     "systemsettings.exe",
     "lockapp.exe",
     "nvidia overlay.exe",
@@ -131,6 +130,29 @@ def list_audio_windows() -> list[dict]:
 
         exe = names.get(pid, "")
         exe_lower = exe.lower()
+        if exe_lower == "applicationframehost.exe":
+            # UWP / Microsoft Store apps live in a child HWND with the real app PID
+            real_pid_box = [0]
+
+            def _child_cb(child_hwnd: int, _clparam: int) -> bool:
+                cpid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(child_hwnd, ctypes.byref(cpid))
+                cval = int(cpid.value)
+                if cval and cval != pid:
+                    real_pid_box[0] = cval
+                    return False
+                return True
+
+            try:
+                user32.EnumChildWindows(hwnd, WNDENUMPROC(_child_cb), 0)
+            except Exception:
+                pass
+            if not real_pid_box[0]:
+                return True
+            pid = real_pid_box[0]
+            exe = names.get(pid, "")
+            exe_lower = exe.lower()
+
         if not exe or exe_lower in _EXCLUDED_EXES or exe_lower == "lotuslampx.exe":
             return True
 

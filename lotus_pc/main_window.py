@@ -337,6 +337,16 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
 """
 
 
+class RefreshableComboBox(QComboBox):
+    """QComboBox that refreshes its dynamic entries right before opening the popup."""
+
+    before_popup = Signal()
+
+    def showPopup(self) -> None:  # noqa: N802
+        self.before_popup.emit()
+        super().showPopup()
+
+
 class StatusDot(QWidget):
     """Crisp 8px painted indicator dot."""
 
@@ -451,6 +461,7 @@ class MainWindow(QMainWindow):
         self._current_rgb: tuple[int, int, int] = (int(saved_rgb[0]), int(saved_rgb[1]), int(saved_rgb[2]))
         self._ambilight_worker: AmbilightWorker | None = None
         self._audio_worker: AudioSyncWorker | None = None
+        self._cached_loopback_devices: list[dict] = []
         self._nav_buttons: list[tuple[QPushButton, str]] = []
         self._swatch_buttons: list[tuple[QPushButton, tuple[int, int, int]]] = []
         self._effect_buttons: list[QPushButton] = []
@@ -683,6 +694,8 @@ class MainWindow(QMainWindow):
             active = idx == index
             btn.setChecked(active)
             btn.setIcon(make_nav_icon(icon_name, "#ededed" if active else "#8e8e94", 16))
+        if index == 3 and hasattr(self, "audio_device_combo"):
+            self._populate_audio_devices(refresh_devices=False)
 
     # ------------------------------------------------------------------ Pages
     def _make_card(self, title: str | None = None) -> tuple[QFrame, QVBoxLayout]:
@@ -969,18 +982,21 @@ class MainWindow(QMainWindow):
         src_row.setSpacing(8)
         src_lbl = QLabel("Источник")
         src_lbl.setFixedWidth(148)
-        self.audio_device_combo = QComboBox()
+        self.audio_device_combo = RefreshableComboBox()
+        self.audio_device_combo.before_popup.connect(
+            lambda: self._populate_audio_devices(refresh_devices=False)
+        )
         refresh_aud_btn = QPushButton()
         refresh_aud_btn.setObjectName("iconBtn")
         refresh_aud_btn.setToolTip("Обновить список окон и аудиоустройств")
         refresh_aud_btn.setIcon(make_nav_icon("refresh", "#a1a1a6", 15))
-        refresh_aud_btn.clicked.connect(self._populate_audio_devices)
+        refresh_aud_btn.clicked.connect(lambda _=False: self._populate_audio_devices(refresh_devices=True))
         src_row.addWidget(src_lbl)
         src_row.addWidget(self.audio_device_combo, 1)
         src_row.addWidget(refresh_aud_btn)
         ctrl_lay.addLayout(src_row)
 
-        self._populate_audio_devices(initial=True)
+        self._populate_audio_devices(initial=True, refresh_devices=True)
         self.audio_device_combo.currentIndexChanged.connect(self._on_audio_device_changed)
 
         mode_row = QHBoxLayout()
@@ -1235,9 +1251,12 @@ class MainWindow(QMainWindow):
             self.monitor_combo.addItem("Монитор 1", 1)
         self.monitor_combo.blockSignals(False)
 
-    def _populate_audio_devices(self, initial: bool = False) -> None:
+    def _populate_audio_devices(self, initial: bool = False, refresh_devices: bool = True) -> None:
         prev_data = self.audio_device_combo.currentData() if (not initial and self.audio_device_combo.count() > 0) else None
         aud_cfg = self.cfg.get("audio", {})
+
+        if refresh_devices or not self._cached_loopback_devices:
+            self._cached_loopback_devices = list_loopback_devices()
 
         self.audio_device_combo.blockSignals(True)
         self.audio_device_combo.clear()
@@ -1255,7 +1274,7 @@ class MainWindow(QMainWindow):
             "Вся система (по умолчанию)",
             {"kind": "device", "index": None},
         )
-        for dev in list_loopback_devices():
+        for dev in self._cached_loopback_devices:
             self.audio_device_combo.addItem(
                 f"Система: {dev['name']}",
                 {"kind": "device", "index": dev["index"]},
