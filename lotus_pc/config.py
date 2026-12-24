@@ -59,6 +59,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "mode": "kick_flash",
         "sensitivity": 1.6,
         "reactivity": 0.65,
+        "brightness": 1.0,
+        "fixed_brightness": False,
         "source_kind": "device",
         "target_exe": "",
         "device_index": None,

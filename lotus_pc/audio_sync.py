@@ -236,12 +236,16 @@ class AudioDSP:
         mode: str = "kick_flash",
         sensitivity: float = 1.6,
         reactivity: float = 0.65,
+        brightness: float = 1.0,
+        fixed_brightness: bool = False,
     ) -> None:
         self.sample_rate = max(8000, int(sample_rate))
         self.chunk = max(256, int(chunk))
         self.mode = mode if mode in AUDIO_MODES else "kick_flash"
         self.sensitivity = max(0.3, min(4.0, float(sensitivity)))
         self.reactivity = max(0.2, min(1.0, float(reactivity)))
+        self.brightness = max(0.1, min(1.0, float(brightness)))
+        self.fixed_brightness = bool(fixed_brightness)
 
         self._ring = np.zeros(self.FFT_SIZE, dtype=np.float32)
         self._window = np.hanning(self.FFT_SIZE).astype(np.float32)
@@ -275,6 +279,8 @@ class AudioDSP:
         mode: str | None = None,
         sensitivity: float | None = None,
         reactivity: float | None = None,
+        brightness: float | None = None,
+        fixed_brightness: bool | None = None,
     ) -> None:
         if mode is not None and mode in AUDIO_MODES:
             self.mode = mode
@@ -282,6 +288,10 @@ class AudioDSP:
             self.sensitivity = max(0.3, min(4.0, float(sensitivity)))
         if reactivity is not None:
             self.reactivity = max(0.2, min(1.0, float(reactivity)))
+        if brightness is not None:
+            self.brightness = max(0.1, min(1.0, float(brightness)))
+        if fixed_brightness is not None:
+            self.fixed_brightness = bool(fixed_brightness)
 
     @staticmethod
     def _band_rms(mag: np.ndarray, mask: np.ndarray) -> float:
@@ -368,33 +378,38 @@ class AudioDSP:
 
         level = float(np.clip(max(n_bass, n_mid * 0.85, n_treble * 0.75), 0.0, 1.0))
 
+        br = self.brightness
+        fixed = self.fixed_brightness
+
         # Silence gate
         if rms < 0.0015:
             self._beat_flash *= 0.6
             self._hat_flash *= 0.6
             n_bass = n_mid = n_treble = level = 0.0
-            target = np.zeros(3, dtype=np.float32)
+            if fixed:
+                idle_hue = self._beat_hue if self.mode in ("beat_color", "club_strobe") else self._hue
+                r, g, b = colorsys.hsv_to_rgb(idle_hue, 1.0, br)
+                target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
+            else:
+                target = np.zeros(3, dtype=np.float32)
         else:
             gamma = 1.7 + 0.7 * react
             mode = self.mode
 
             if mode == "kick_flash":
                 self._hue = (self._hue + 0.0015 + (0.045 if is_beat else 0.0)) % 1.0
-                raw_v = max(self._beat_flash, n_bass * 0.65)
-                val = float(np.clip(raw_v ** gamma, 0.0, 1.0))
+                val = br if fixed else float(np.clip(max(self._beat_flash, n_bass * 0.65) ** gamma, 0.0, 1.0)) * br
                 r, g, b = colorsys.hsv_to_rgb(self._hue, 1.0, val)
                 target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
 
             elif mode == "beat_color":
-                raw_v = max(self._beat_flash, 0.18 + n_bass * 0.75)
-                val = float(np.clip(raw_v ** (gamma * 0.85), 0.0, 1.0))
+                val = br if fixed else float(np.clip(max(self._beat_flash, 0.18 + n_bass * 0.75) ** (gamma * 0.85), 0.0, 1.0)) * br
                 r, g, b = colorsys.hsv_to_rgb(self._beat_hue, 1.0, val)
                 target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
 
             elif mode == "bass_pulse":
                 self._hue = (self._hue + 0.002 + n_mid * 0.004) % 1.0
-                raw_v = max(n_bass * 0.92, self._beat_flash * 0.95)
-                val = float(np.clip(raw_v ** gamma, 0.0, 1.0))
+                val = br if fixed else float(np.clip(max(n_bass * 0.92, self._beat_flash * 0.95) ** gamma, 0.0, 1.0)) * br
                 r, g, b = colorsys.hsv_to_rgb(self._hue, 1.0, val)
                 target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
 
@@ -404,13 +419,22 @@ class AudioDSP:
                 bv = (n_treble ** gamma) * 255.0
                 floor_w = min(rv, gv, bv) * 0.55
                 target = np.array([rv - floor_w, gv - floor_w, bv - floor_w], dtype=np.float32)
+                if fixed:
+                    peak = float(target.max())
+                    if peak > 1.0:
+                        target = target * ((255.0 * br) / peak)
+                    else:
+                        r, g, b = colorsys.hsv_to_rgb(self._hue, 1.0, br)
+                        target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
+                else:
+                    target = target * br
 
             else:  # club_strobe
                 if self._hat_flash > 0.65 and self._beat_flash < 0.45:
-                    val = float(np.clip(self._hat_flash ** 1.6, 0.0, 1.0))
+                    val = br if fixed else float(np.clip(self._hat_flash ** 1.6, 0.0, 1.0)) * br
                     target = np.array([150.0 * val, 235.0 * val, 255.0 * val], dtype=np.float32)
                 else:
-                    val = float(np.clip(max(self._beat_flash, n_bass * 0.5) ** (gamma * 1.05), 0.0, 1.0))
+                    val = br if fixed else float(np.clip(max(self._beat_flash, n_bass * 0.5) ** (gamma * 1.05), 0.0, 1.0)) * br
                     r, g, b = colorsys.hsv_to_rgb(self._beat_hue, 1.0, val)
                     target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
 
@@ -422,6 +446,14 @@ class AudioDSP:
         else:
             attack_alpha = 0.18 + 0.35 * react
         self._smooth_rgb = self._smooth_rgb * (1.0 - attack_alpha) + target * attack_alpha
+
+        if fixed:
+            # Keep constant brightness even while blending between two opposite hues
+            cur_max = float(self._smooth_rgb.max())
+            if cur_max > 1.0:
+                self._smooth_rgb = self._smooth_rgb * ((255.0 * br) / cur_max)
+            else:
+                self._smooth_rgb = target.copy()
 
         rgb_out = (
             int(np.clip(self._smooth_rgb[0], 0, 255)),
@@ -445,6 +477,8 @@ class AudioSyncWorker(threading.Thread):
         mode: str = "kick_flash",
         sensitivity: float = 1.6,
         reactivity: float = 0.65,
+        brightness: float = 1.0,
+        fixed_brightness: bool = False,
         device_index: int | None = None,
         target_pid: int | None = None,
     ) -> None:
@@ -459,6 +493,8 @@ class AudioSyncWorker(threading.Thread):
         self._mode = mode if mode in AUDIO_MODES else "kick_flash"
         self._sensitivity = max(0.3, min(4.0, float(sensitivity)))
         self._reactivity = max(0.2, min(1.0, float(reactivity)))
+        self._brightness = max(0.1, min(1.0, float(brightness)))
+        self._fixed_brightness = bool(fixed_brightness)
         self._device_index = device_index
         self._target_pid = target_pid
 
@@ -467,6 +503,8 @@ class AudioSyncWorker(threading.Thread):
         mode: str | None = None,
         sensitivity: float | None = None,
         reactivity: float | None = None,
+        brightness: float | None = None,
+        fixed_brightness: bool | None = None,
     ) -> None:
         with self._lock:
             if mode is not None and mode in AUDIO_MODES:
@@ -475,6 +513,10 @@ class AudioSyncWorker(threading.Thread):
                 self._sensitivity = max(0.3, min(4.0, float(sensitivity)))
             if reactivity is not None:
                 self._reactivity = max(0.2, min(1.0, float(reactivity)))
+            if brightness is not None:
+                self._brightness = max(0.1, min(1.0, float(brightness)))
+            if fixed_brightness is not None:
+                self._fixed_brightness = bool(fixed_brightness)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -499,6 +541,8 @@ class AudioSyncWorker(threading.Thread):
                 mode=self._mode,
                 sensitivity=self._sensitivity,
                 reactivity=self._reactivity,
+                brightness=self._brightness,
+                fixed_brightness=self._fixed_brightness,
             )
 
         pcm_lock = threading.Lock()
@@ -551,6 +595,8 @@ class AudioSyncWorker(threading.Thread):
                                 mode=self._mode,
                                 sensitivity=self._sensitivity,
                                 reactivity=self._reactivity,
+                                brightness=self._brightness,
+                                fixed_brightness=self._fixed_brightness,
                             )
                         rgb, level, bands, is_beat = dsp.process_chunk(seg, now=now)
                         lum = max(rgb)
@@ -568,6 +614,14 @@ class AudioSyncWorker(threading.Thread):
                     remainder = merged[offset:]
                 elif (now - last_audio_ts) > 0.12:
                     # Feed silence smoothly when target app is paused/quiet
+                    with self._lock:
+                        dsp.update_params(
+                            mode=self._mode,
+                            sensitivity=self._sensitivity,
+                            reactivity=self._reactivity,
+                            brightness=self._brightness,
+                            fixed_brightness=self._fixed_brightness,
+                        )
                     rgb, level, bands, is_beat = dsp.process_chunk(silence_chunk, now=now)
                     peak_rgb = rgb
                     peak_lum = max(rgb)
@@ -636,6 +690,8 @@ class AudioSyncWorker(threading.Thread):
                     mode=self._mode,
                     sensitivity=self._sensitivity,
                     reactivity=self._reactivity,
+                    brightness=self._brightness,
+                    fixed_brightness=self._fixed_brightness,
                 )
 
             min_interval = 1.0 / self.TARGET_FPS
@@ -666,6 +722,8 @@ class AudioSyncWorker(threading.Thread):
                         mode=self._mode,
                         sensitivity=self._sensitivity,
                         reactivity=self._reactivity,
+                        brightness=self._brightness,
+                        fixed_brightness=self._fixed_brightness,
                     )
 
                 now = time.monotonic()

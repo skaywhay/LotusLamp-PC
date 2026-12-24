@@ -1034,6 +1034,19 @@ class MainWindow(QMainWindow):
             self._on_audio_params_changed,
             suffix="%",
         )
+        self.slider_aud_br, self.label_aud_br = self._make_slider_row(
+            ctrl_lay,
+            "Яркость",
+            10,
+            100,
+            int(float(aud_cfg.get("brightness", 1.0)) * 100),
+            self._on_audio_params_changed,
+            suffix="%",
+        )
+        self.chk_aud_fixed_br = QCheckBox("Постоянная яркость (не зависит от громкости)")
+        self.chk_aud_fixed_br.setChecked(bool(aud_cfg.get("fixed_brightness", False)))
+        self.chk_aud_fixed_br.stateChanged.connect(self._on_audio_params_changed)
+        ctrl_lay.addWidget(self.chk_aud_fixed_br)
 
         self.audio_btn = QPushButton("Запустить цветомузыку")
         self.audio_btn.setObjectName("primaryBtn")
@@ -1611,6 +1624,8 @@ class MainWindow(QMainWindow):
         mode = self.audio_mode_combo.currentData() or "kick_flash"
         sens = self.slider_sens.value() / 100.0
         react = self.slider_react.value() / 100.0
+        aud_br = self.slider_aud_br.value() / 100.0
+        fixed_br = self.chk_aud_fixed_br.isChecked()
         src = self.audio_device_combo.currentData()
         target_pid = src.get("pid") if isinstance(src, dict) and src.get("kind") == "pid" else None
         dev_idx = src.get("index") if isinstance(src, dict) and src.get("kind") == "device" else None
@@ -1623,6 +1638,8 @@ class MainWindow(QMainWindow):
             mode=mode,
             sensitivity=sens,
             reactivity=react,
+            brightness=aud_br,
+            fixed_brightness=fixed_br,
             device_index=dev_idx,
             target_pid=target_pid,
         )
@@ -1673,16 +1690,26 @@ class MainWindow(QMainWindow):
         mode = self.audio_mode_combo.currentData() or "kick_flash"
         sens = self.slider_sens.value() / 100.0
         react = self.slider_react.value() / 100.0
+        aud_br = self.slider_aud_br.value() / 100.0
+        fixed_br = self.chk_aud_fixed_br.isChecked()
         src = self.audio_device_combo.currentData()
         source_kind = src.get("kind", "device") if isinstance(src, dict) else "device"
         target_exe = src.get("exe", "") if isinstance(src, dict) and source_kind == "pid" else ""
         dev_idx = src.get("index") if isinstance(src, dict) and source_kind == "device" else None
         if self._audio_worker is not None:
-            self._audio_worker.update_settings(mode=mode, sensitivity=sens, reactivity=react)
+            self._audio_worker.update_settings(
+                mode=mode,
+                sensitivity=sens,
+                reactivity=react,
+                brightness=aud_br,
+                fixed_brightness=fixed_br,
+            )
         self.cfg["audio"] = {
             "mode": mode,
             "sensitivity": sens,
             "reactivity": react,
+            "brightness": aud_br,
+            "fixed_brightness": fixed_br,
             "source_kind": source_kind,
             "target_exe": target_exe,
             "device_index": dev_idx,
