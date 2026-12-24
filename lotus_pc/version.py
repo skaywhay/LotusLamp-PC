@@ -1,4 +1,4 @@
 """Application version and GitHub repository metadata."""
 
-__version__ = "1.2.3"
+__version__ = "1.2.4"
 GITHUB_REPO = "skaywhay/LotusLamp-PC"

@@ -257,9 +257,9 @@ class AudioDSP:
         self._treble_mask = (freqs >= 2200.0) & (freqs <= 12000.0)
 
         # Per-band AGC peaks
-        self._peak_sub = 0.04
-        self._peak_mid = 0.03
-        self._peak_treble = 0.02
+        self._peak_sub = 0.005
+        self._peak_mid = 0.004
+        self._peak_treble = 0.003
 
         # Beat detector state
         self._prev_sub = 0.0
@@ -328,33 +328,38 @@ class AudioDSP:
 
         # Per-band adaptive AGC (fast attack, gentle release)
         decay_agc = 0.988 ** (self.chunk / 512.0)
-        self._peak_sub = max(0.012, self._peak_sub * decay_agc, kick_e)
-        self._peak_mid = max(0.010, self._peak_mid * decay_agc, mid_e)
-        self._peak_treble = max(0.008, self._peak_treble * decay_agc, treble_e)
+        self._peak_sub = max(0.002, self._peak_sub * decay_agc, kick_e)
+        self._peak_mid = max(0.0018, self._peak_mid * decay_agc, mid_e)
+        self._peak_treble = max(0.0015, self._peak_treble * decay_agc, treble_e)
 
         sens = self.sensitivity
         react = self.reactivity
 
-        n_bass = float(np.clip((kick_e / self._peak_sub) * sens * 0.72, 0.0, 1.0))
-        n_mid = float(np.clip((mid_e / self._peak_mid) * sens * 0.72, 0.0, 1.0))
-        n_treble = float(np.clip((treble_e / self._peak_treble) * sens * 0.72, 0.0, 1.0))
+        kick_norm = kick_e / self._peak_sub
+        mid_norm = mid_e / self._peak_mid
+        treble_norm = treble_e / self._peak_treble
 
-        # Spectral flux onset detector on sub-bass/kick
-        flux = max(0.0, kick_e - self._prev_sub)
-        self._prev_sub = kick_e
+        n_bass = float(np.clip(kick_norm * sens * 0.72, 0.0, 1.0))
+        n_mid = float(np.clip(mid_norm * sens * 0.72, 0.0, 1.0))
+        n_treble = float(np.clip(treble_norm * sens * 0.72, 0.0, 1.0))
+
+        # Spectral flux onset detector on AGC-normalized sub-bass/kick
+        flux = max(0.0, kick_norm - self._prev_sub)
+        self._prev_sub = kick_norm
         self._flux_hist.append(flux)
 
         is_beat = False
+        sens_factor = max(0.55, min(1.35, 1.45 - 0.30 * sens))
         if len(self._flux_hist) >= 6:
             arr = np.fromiter(self._flux_hist, dtype=np.float32)
-            thresh = float(arr.mean() + (1.65 - 0.35 * react) * arr.std())
+            thresh = float(arr.mean() + (1.45 - 0.35 * react) * sens_factor * arr.std())
         else:
-            thresh = 0.015
+            thresh = 0.08
 
         if (
-            rms >= 0.0025
-            and flux > max(thresh, 0.004)
-            and kick_e > 0.008
+            rms >= 0.0018
+            and flux > max(thresh, 0.045)
+            and kick_norm > 0.35
             and (now - self._last_beat_ts) >= 0.14
         ):
             is_beat = True
@@ -363,9 +368,13 @@ class AudioDSP:
             self._beat_hue = (self._beat_hue + 0.31) % 1.0
 
         # Hi-hat / snare transient for club_strobe
-        t_flux = max(0.0, treble_e - self._prev_treble)
-        self._prev_treble = treble_e
-        hat_triggered = rms >= 0.0025 and t_flux > self._peak_treble * 0.32 and treble_e > 0.005
+        t_flux = max(0.0, treble_norm - self._prev_treble)
+        self._prev_treble = treble_norm
+        hat_triggered = (
+            rms >= 0.0018
+            and t_flux > max(0.12, 0.24 - 0.08 * react)
+            and treble_norm > 0.38
+        )
         if hat_triggered:
             self._hat_flash = 1.0
 
@@ -439,7 +448,7 @@ class AudioDSP:
                     target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
 
         rising = target.max() > self._smooth_rgb.max()
-        if is_beat and rising:
+        if is_beat or (self.mode == "club_strobe" and hat_triggered):
             attack_alpha = 0.96
         elif rising:
             attack_alpha = 0.85
@@ -587,6 +596,9 @@ class AudioSyncWorker(threading.Thread):
                     merged = np.concatenate([remainder, *chunks_batch]) if remainder.size else np.concatenate(chunks_batch)
                     offset = 0
                     total = merged.size
+                    n_chunks = total // chunk_size
+                    chunk_dt = chunk_size / 48000.0
+                    seg_ts = now - max(0, n_chunks - 1) * chunk_dt
                     while offset + chunk_size <= total:
                         seg = merged[offset : offset + chunk_size]
                         offset += chunk_size
@@ -598,11 +610,14 @@ class AudioSyncWorker(threading.Thread):
                                 brightness=self._brightness,
                                 fixed_brightness=self._fixed_brightness,
                             )
-                        rgb, level, bands, is_beat = dsp.process_chunk(seg, now=now)
+                        rgb, level, bands, is_beat = dsp.process_chunk(seg, now=seg_ts)
+                        seg_ts += chunk_dt
                         lum = max(rgb)
                         if is_beat:
                             pending_beat = True
-                        if lum >= peak_lum or (pending_beat and is_beat):
+                            peak_rgb = rgb
+                            peak_lum = lum
+                        elif not pending_beat and lum >= peak_lum:
                             peak_rgb = rgb
                             peak_lum = lum
                         peak_level = max(peak_level, level)
@@ -732,7 +747,9 @@ class AudioSyncWorker(threading.Thread):
                 lum = max(rgb)
                 if is_beat:
                     pending_beat = True
-                if lum >= peak_lum or (pending_beat and is_beat):
+                    peak_rgb = rgb
+                    peak_lum = lum
+                elif not pending_beat and lum >= peak_lum:
                     peak_rgb = rgb
                     peak_lum = lum
                 peak_level = max(peak_level, level)
