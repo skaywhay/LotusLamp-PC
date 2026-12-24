@@ -2,24 +2,36 @@
 
 [Русский](README.md) | English
 
-A Windows desktop application for controlling Bluetooth LE (BLE) RGB/ARGB LED strips from your PC.
+A simple Windows app for controlling Bluetooth RGB/ARGB LED strips directly from your PC — pick colors, run built-in effects, sync lighting to your screen (Ambilight), or react to music.
 
-## Supported Controllers
+## Installation
 
-- **LotusLamp X / ELK-BLEDOM** (`7E ... EF` protocol)
-- **MR. Star / GATT--DEMO** (`BC ... 55` protocol)
+Open the [latest release page](https://github.com/skaywhay/LotusLamp-PC/releases/latest) and download one of the two options:
 
-The protocol is detected automatically on connection (and can also be selected manually in Settings). For LED strips with non-standard channel wiring, RGB channel order calibration (`RGB`, `GRB`, `RBG`, `GBR`, `BRG`, `BGR`) is available along with `R / G / B` test buttons.
+- **LotusLampX-Setup.exe** — standard Windows installer. Creates shortcuts and does not require administrator privileges.
+- **LotusLampX-Portable.zip** — portable version with no installation required. Extract the archive to any folder and run `LotusLampX.exe`.
+
+Requires Windows 10 or Windows 11 and Bluetooth on your PC (built-in or USB adapter).
+
+## Quick Start
+
+1. Fully close your LED strip's mobile app on your phone (Bluetooth strips only accept one active connection at a time).
+2. Make sure Bluetooth is turned on in Windows and launch **LotusLamp X**.
+3. In the bottom-left panel, click **Scan**, pick your strip from the list, and click **Connect**.
+
+On future launches, the app will reconnect to your strip automatically.
 
 ## Features
 
-- **Color**: quick presets, system color picker, individual R/G/B channel sliders, and master brightness.
-- **Effects**: built-in dynamic controller modes with animation speed control.
-- **Screen (Ambilight)**: real-time monitor color sync with monitor selection, capture zones (edges, full screen, center), FPS, smoothing, saturation, brightness, and minimum brightness controls.
-- **Music**: audio visualizer supporting per-window / per-app audio capture (Windows WASAPI Process Loopback) as well as system-wide loopback; 5 reactive modes (Beat Flash, Beat Color Switch, Smooth Bass, RGB Spectrum, Club Drive); sensitivity, reactivity, brightness, and fixed-brightness controls; 3-band analyzer and beat indicator.
-- **Windows Integration**: system tray support, launch at Windows startup, auto-connect to the last strip, live RU/EN interface language switcher, and automatic update checks via GitHub Releases.
+- **Color & Brightness** — one-click color presets, full color picker, individual Red/Green/Blue sliders, and master brightness.
+- **Built-in Effects** — dynamic controller modes with animation speed control.
+- **Screen Sync (Ambilight)** — matches your strip color to your monitor in real time. Choose which monitor and capture area to track (screen edges, full screen, or center for movies and games), plus smoothing, saturation, and brightness.
+- **Music Sync** — reacts to audio on your PC. Capture sound from a **specific window or app** (such as just your browser or music player) or from the entire system. Includes 5 reactive modes, sensitivity, reactivity, brightness, and a fixed-brightness option.
+- **Everyday Comfort** — minimize to system tray, launch with Windows, automatic update checks, and live language switching (Русский / English) in Settings.
 
 ## Global Hotkeys
+
+Work even when the app is minimized to the system tray:
 
 | Shortcut | Action |
 | --- | --- |
@@ -27,33 +39,15 @@ The protocol is detected automatically on connection (and can also be selected m
 | `Ctrl+Alt+A` | Start or stop Ambilight |
 | `Ctrl+Alt+M` | Start or stop Music Sync |
 
-## Installation
+## Supported Strips
 
-Prebuilt binaries are published on [GitHub Releases](https://github.com/skaywhay/LotusLamp-PC/releases):
+The app works with common Bluetooth LED controllers and detects the strip type automatically:
 
-- `LotusLampX-Setup-<version>.exe` — Windows installer (installs per-user, no administrator privileges required).
-- `LotusLampX-Portable-<version>.zip` — portable build: extract the archive and run `LotusLampX.exe`.
+- **LotusLamp X** (usually appears as `ELK-BLEDOM` or `MELK-...`)
+- **MR. Star** (usually appears as `GATT--DEMO` or `MR-...`)
 
-## Running from Source
+## Troubleshooting
 
-Requirements: Windows 10/11, Bluetooth adapter with BLE support, Python 3.12+.
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\pip install -r requirements.txt
-.\.venv\Scripts\python main.py
-```
-
-## Building a Release Locally
-
-To build the portable ZIP archive and Windows installer (requires Inno Setup 6 for the `.exe` installer), run in PowerShell:
-
-```powershell
-.\build_release.ps1
-```
-
-The resulting `LotusLampX-Portable-<version>.zip` and `LotusLampX-Setup-<version>.exe` files will be placed in the `release/` folder.
-
-## Bluetooth Note
-
-BLE LED controllers only accept a single active connection at a time. Make sure to close the strip's mobile app on your phone before connecting from your PC.
+- **Strip is not found or fails to connect** — make sure the mobile app on your phone is completely closed (not just minimized) and the strip is powered on.
+- **Colors do not match what you select** (for example, red shows up as green or blue) — go to **Settings → Color Order**, choose the matching order (`GRB`, `BRG`, etc.), and verify using the `R`, `G`, `B` test buttons right next to it.
+- **Installer fails to launch** — download **LotusLampX-Portable.zip** from the release page, extract it, and run `LotusLampX.exe` directly.
