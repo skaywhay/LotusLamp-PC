@@ -39,6 +39,7 @@ def _resolve_config_path() -> Path:
 CONFIG_PATH = _resolve_config_path()
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "language": "ru",
     "device_address": "",
     "device_name": "",
     "protocol": "auto",

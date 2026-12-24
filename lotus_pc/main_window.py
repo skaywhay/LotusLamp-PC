@@ -35,22 +35,23 @@ from .audio_sync import (
 from .ble_controller import BLEController
 from .config import get_autostart, load_config, save_config, set_autostart
 from .hotkeys import HotkeyManager
+from .i18n import LANGUAGES, get_localized_effects, tr, translate_ble_message
 from .icons import build_app_icon, make_nav_icon, render_app_pixmap
-from .protocol import COLOR_ORDERS, PROTOCOLS, get_effects
+from .protocol import COLOR_ORDERS, PROTOCOLS
 from .updater import UpdateInfo, check_for_updates_async, download_and_launch_update
 from .version import __version__
 
 PRESET_COLORS: list[tuple[str, tuple[int, int, int]]] = [
-    ("Красный", (255, 0, 0)),
-    ("Оранжевый", (255, 80, 0)),
-    ("Янтарный", (255, 200, 0)),
-    ("Зелёный", (0, 255, 0)),
-    ("Бирюзовый", (0, 255, 255)),
-    ("Синий", (0, 0, 255)),
-    ("Фиолетовый", (150, 0, 255)),
-    ("Розовый", (255, 0, 150)),
-    ("Тёплый белый", (255, 195, 120)),
-    ("Холодный белый", (255, 255, 255)),
+    ("preset_red", (255, 0, 0)),
+    ("preset_orange", (255, 80, 0)),
+    ("preset_amber", (255, 200, 0)),
+    ("preset_green", (0, 255, 0)),
+    ("preset_cyan", (0, 255, 255)),
+    ("preset_blue", (0, 0, 255)),
+    ("preset_purple", (150, 0, 255)),
+    ("preset_pink", (255, 0, 150)),
+    ("preset_warm_white", (255, 195, 120)),
+    ("preset_cool_white", (255, 255, 255)),
 ]
 
 STUDIO_QSS = """
@@ -453,21 +454,30 @@ class MainWindow(QMainWindow):
     def __init__(self, auto_connect: bool = True) -> None:
         super().__init__()
         self.cfg = load_config()
+        saved_lang = str(self.cfg.get("language", "ru")).lower()
+        self._lang: str = "en" if saved_lang == "en" else "ru"
         self._connected = False
         self._power_on = True
         self._force_quit = False
         self._updating_sliders = False
-        self._active_mode_label = "Цвет"
+        self._active_mode_key = "color"
+        self._active_effect_id: int | None = None
+        self._last_ble_message = "Не подключено"
+        self._ble_busy = False
         self._pending_update: UpdateInfo | None = None
+        self._update_state: tuple[str, str] = ("idle", "")
+        self._update_downloading = False
         self._manual_update_check = False
         saved_rgb = self.cfg.get("last_color", [255, 80, 0])
         self._current_rgb: tuple[int, int, int] = (int(saved_rgb[0]), int(saved_rgb[1]), int(saved_rgb[2]))
         self._ambilight_worker: AmbilightWorker | None = None
         self._audio_worker: AudioSyncWorker | None = None
         self._cached_loopback_devices: list[dict] = []
-        self._nav_buttons: list[tuple[QPushButton, str]] = []
-        self._swatch_buttons: list[tuple[QPushButton, tuple[int, int, int]]] = []
-        self._effect_buttons: list[QPushButton] = []
+        self._nav_buttons: list[tuple[QPushButton, str, str]] = []
+        self._swatch_buttons: list[tuple[QPushButton, tuple[int, int, int], str]] = []
+        self._effect_buttons: list[tuple[QPushButton, int]] = []
+        self._tr_text_bindings: list[tuple[object, str]] = []
+        self._tr_tooltip_bindings: list[tuple[QWidget, str]] = []
 
         self.setWindowTitle("LotusLamp X")
         self.setMinimumSize(680, 500)
@@ -504,7 +514,7 @@ class MainWindow(QMainWindow):
         self._build_tray()
         self._restore_saved_device()
         self._select_nav(0)
-        self._refresh_led_bar()
+        self._retranslate_ui()
 
         self.hotkeys = HotkeyManager(
             on_toggle_power=lambda: self.sig_hotkey_power.emit(),
@@ -519,6 +529,20 @@ class MainWindow(QMainWindow):
         if auto_connect and self.cfg.get("check_updates", True):
             self._manual_update_check = False
             check_for_updates_async(lambda info, err: self.sig_update_result.emit(info, err))
+
+    # ------------------------------------------------------------------ Localization
+    def _t(self, key: str, **kwargs) -> str:
+        return tr(self._lang, key, **kwargs)
+
+    def _bind_text(self, widget, key: str):
+        self._tr_text_bindings.append((widget, key))
+        widget.setText(self._t(key))
+        return widget
+
+    def _bind_tooltip(self, widget: QWidget, key: str) -> QWidget:
+        self._tr_tooltip_bindings.append((widget, key))
+        widget.setToolTip(self._t(key))
+        return widget
 
     # ------------------------------------------------------------------ Layout shell
     def _build_ui(self) -> None:
@@ -553,10 +577,10 @@ class MainWindow(QMainWindow):
         brand_text.setSpacing(0)
         title = QLabel("LotusLamp X")
         title.setObjectName("brandTitle")
-        sub = QLabel(f"Пульт ленты · v{__version__}")
-        sub.setObjectName("brandSub")
+        self.brand_sub = QLabel(self._t("brand_sub", version=__version__))
+        self.brand_sub.setObjectName("brandSub")
         brand_text.addWidget(title)
-        brand_text.addWidget(sub)
+        brand_text.addWidget(self.brand_sub)
         brand_row.addLayout(brand_text, 1)
         layout.addLayout(brand_row)
 
@@ -564,14 +588,14 @@ class MainWindow(QMainWindow):
         nav_wrap = QVBoxLayout()
         nav_wrap.setSpacing(4)
         nav_items = [
-            ("Цвет", "color"),
-            ("Эффекты", "effects"),
-            ("Экран", "screen"),
-            ("Музыка", "music"),
-            ("Настройки", "settings"),
+            ("nav_color", "color"),
+            ("nav_effects", "effects"),
+            ("nav_screen", "screen"),
+            ("nav_music", "music"),
+            ("nav_settings", "settings"),
         ]
-        for idx, (label, icon_name) in enumerate(nav_items):
-            btn = QPushButton(f"  {label}")
+        for idx, (text_key, icon_name) in enumerate(nav_items):
+            btn = QPushButton(f"  {self._t(text_key)}")
             btn.setObjectName("navBtn")
             btn.setCheckable(True)
             btn.setFixedHeight(36)
@@ -579,7 +603,7 @@ class MainWindow(QMainWindow):
             btn.setIconSize(QSize(16, 16))
             btn.clicked.connect(lambda _=False, i=idx: self._select_nav(i))
             nav_wrap.addWidget(btn)
-            self._nav_buttons.append((btn, icon_name))
+            self._nav_buttons.append((btn, icon_name, text_key))
         layout.addLayout(nav_wrap)
 
         layout.addStretch(1)
@@ -593,7 +617,7 @@ class MainWindow(QMainWindow):
         dock = QVBoxLayout()
         dock.setSpacing(8)
 
-        dock_lbl = QLabel("Устройство BLE")
+        dock_lbl = self._bind_text(QLabel(), "ble_device")
         dock_lbl.setObjectName("sidebarSection")
         dock.addWidget(dock_lbl)
 
@@ -603,7 +627,7 @@ class MainWindow(QMainWindow):
         status_row = QHBoxLayout()
         status_row.setSpacing(8)
         self.status_dot = StatusDot("#7c7c82")
-        self.status_label = QLabel("Не подключено")
+        self.status_label = QLabel(self._t("status_disconnected"))
         self.status_label.setObjectName("mutedNote")
         self.status_label.setWordWrap(True)
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -613,11 +637,11 @@ class MainWindow(QMainWindow):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
-        self.scan_btn = QPushButton("Поиск")
+        self.scan_btn = self._bind_text(QPushButton(), "btn_scan")
         self.scan_btn.clicked.connect(self._on_scan_clicked)
         btn_row.addWidget(self.scan_btn)
 
-        self.connect_btn = QPushButton("Подключить")
+        self.connect_btn = QPushButton(self._t("btn_connect"))
         self.connect_btn.setObjectName("primaryBtn")
         self.connect_btn.clicked.connect(self._on_connect_clicked)
         btn_row.addWidget(self.connect_btn, 1)
@@ -650,7 +674,7 @@ class MainWindow(QMainWindow):
         self.led_meta_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         meta_row.addWidget(self.led_meta_label, 1)
 
-        self.power_btn = QPushButton(" Включена")
+        self.power_btn = QPushButton(self._t("power_on"))
         self.power_btn.setIcon(make_nav_icon("power", "#ededed", 14))
         self.power_btn.setIconSize(QSize(14, 14))
         self.power_btn.setFixedHeight(32)
@@ -679,12 +703,12 @@ class MainWindow(QMainWindow):
         self.update_banner_label.setStyleSheet("color: #ededed; font-size: 12px;")
         self.update_banner_label.setWordWrap(True)
         ub_lay.addWidget(self.update_banner_label, 1)
-        self.update_install_btn = QPushButton("Обновить")
+        self.update_install_btn = QPushButton(self._t("btn_update"))
         self.update_install_btn.setObjectName("primaryBtn")
         self.update_install_btn.setFixedHeight(28)
         self.update_install_btn.clicked.connect(self._on_install_update_clicked)
         ub_lay.addWidget(self.update_install_btn)
-        dismiss_btn = QPushButton("Позже")
+        dismiss_btn = self._bind_text(QPushButton(), "btn_later")
         dismiss_btn.setFixedHeight(28)
         dismiss_btn.clicked.connect(self.update_banner.hide)
         ub_lay.addWidget(dismiss_btn)
@@ -695,7 +719,7 @@ class MainWindow(QMainWindow):
 
     def _select_nav(self, index: int) -> None:
         self.pages.setCurrentIndex(index)
-        for idx, (btn, icon_name) in enumerate(self._nav_buttons):
+        for idx, (btn, icon_name, _text_key) in enumerate(self._nav_buttons):
             active = idx == index
             btn.setChecked(active)
             btn.setIcon(make_nav_icon(icon_name, "#ededed" if active else "#8e8e94", 16))
@@ -710,13 +734,13 @@ class MainWindow(QMainWindow):
         combo.view().setTextElideMode(Qt.TextElideMode.ElideRight)
         return combo
 
-    def _make_scroll_page(self, page_title: str) -> tuple[QWidget, QVBoxLayout]:
+    def _make_scroll_page(self, title_key: str) -> tuple[QWidget, QVBoxLayout]:
         page = QWidget()
         outer = QVBoxLayout(page)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(12)
 
-        title = QLabel(page_title)
+        title = self._bind_text(QLabel(), title_key)
         title.setObjectName("pageTitle")
         outer.addWidget(title)
 
@@ -734,14 +758,14 @@ class MainWindow(QMainWindow):
         outer.addWidget(scroll, 1)
         return page, layout
 
-    def _make_card(self, title: str | None = None) -> tuple[QFrame, QVBoxLayout]:
+    def _make_card(self, title_key: str | None = None) -> tuple[QFrame, QVBoxLayout]:
         card = QFrame()
         card.setObjectName("card")
         lay = QVBoxLayout(card)
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(12)
-        if title:
-            lbl = QLabel(title)
+        if title_key:
+            lbl = self._bind_text(QLabel(), title_key)
             lbl.setObjectName("cardTitle")
             lay.addWidget(lbl)
         return card, lay
@@ -749,7 +773,7 @@ class MainWindow(QMainWindow):
     def _make_slider_row(
         self,
         parent_layout: QVBoxLayout,
-        title: str,
+        title_key: str,
         low: int,
         high: int,
         initial: int,
@@ -759,7 +783,7 @@ class MainWindow(QMainWindow):
     ) -> tuple[QSlider, QLabel]:
         row = QHBoxLayout()
         row.setSpacing(12)
-        lbl = QLabel(title)
+        lbl = self._bind_text(QLabel(), title_key)
         lbl.setFixedWidth(label_width)
         slider = QSlider(Qt.Orientation.Horizontal)
         slider.setRange(low, high)
@@ -781,18 +805,18 @@ class MainWindow(QMainWindow):
         return slider, val_lbl
 
     def _build_color_page(self) -> QWidget:
-        page, layout = self._make_scroll_page("Цвет")
+        page, layout = self._make_scroll_page("page_color")
 
         # Card 1: Swatches
         sw_card, sw_lay = self._make_card()
         sw_head = QHBoxLayout()
         sw_head.setSpacing(8)
-        sw_title = QLabel("Быстрые цвета")
+        sw_title = self._bind_text(QLabel(), "quick_colors")
         sw_title.setObjectName("cardTitle")
         sw_head.addWidget(sw_title)
         sw_head.addStretch(1)
 
-        pick_btn = QPushButton("Палитра")
+        pick_btn = self._bind_text(QPushButton(), "btn_palette")
         pick_btn.setFixedHeight(28)
         pick_btn.clicked.connect(self._open_color_dialog)
         sw_head.addWidget(pick_btn)
@@ -802,25 +826,25 @@ class MainWindow(QMainWindow):
         sw_grid.setContentsMargins(0, 0, 0, 0)
         sw_grid.setHorizontalSpacing(8)
         sw_grid.setVerticalSpacing(8)
-        for idx, (name, rgb) in enumerate(PRESET_COLORS):
+        for idx, (name_key, rgb) in enumerate(PRESET_COLORS):
             btn = QPushButton()
-            btn.setToolTip(name)
+            self._bind_tooltip(btn, name_key)
             btn.setFixedHeight(32)
             btn.setMinimumWidth(0)
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, c=rgb: self._apply_manual_color(*c))
             sw_grid.addWidget(btn, idx // 5, idx % 5)
-            self._swatch_buttons.append((btn, rgb))
+            self._swatch_buttons.append((btn, rgb, name_key))
         sw_lay.addLayout(sw_grid)
         layout.addWidget(sw_card)
 
         # Card 2: RGB channels & Brightness
-        ch_card, ch_lay = self._make_card("Каналы и яркость")
+        ch_card, ch_lay = self._make_card("channels_brightness")
         r, g, b = self._current_rgb
-        self.slider_r, self.label_r = self._make_slider_row(ch_lay, "Красный", 0, 255, r, self._on_rgb_slider, label_width=112)
-        self.slider_g, self.label_g = self._make_slider_row(ch_lay, "Зелёный", 0, 255, g, self._on_rgb_slider, label_width=112)
-        self.slider_b, self.label_b = self._make_slider_row(ch_lay, "Синий", 0, 255, b, self._on_rgb_slider, label_width=112)
+        self.slider_r, self.label_r = self._make_slider_row(ch_lay, "red", 0, 255, r, self._on_rgb_slider, label_width=112)
+        self.slider_g, self.label_g = self._make_slider_row(ch_lay, "green", 0, 255, g, self._on_rgb_slider, label_width=112)
+        self.slider_b, self.label_b = self._make_slider_row(ch_lay, "blue", 0, 255, b, self._on_rgb_slider, label_width=112)
 
         sep = QFrame()
         sep.setObjectName("hairline")
@@ -828,7 +852,7 @@ class MainWindow(QMainWindow):
 
         self.slider_brightness, self.label_brightness = self._make_slider_row(
             ch_lay,
-            "Яркость",
+            "brightness",
             0,
             100,
             int(self.cfg.get("brightness", 100)),
@@ -843,7 +867,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _style_swatches(self, active_rgb: tuple[int, int, int]) -> None:
-        for btn, rgb in self._swatch_buttons:
+        for btn, rgb, _name_key in self._swatch_buttons:
             r, g, b = rgb
             selected = rgb == active_rgb
             border = "2px solid #ededed" if selected else "1px solid rgba(255,255,255,0.14)"
@@ -859,17 +883,17 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
 
-        title = QLabel("Эффекты")
+        title = self._bind_text(QLabel(), "page_effects")
         title.setObjectName("pageTitle")
         layout.addWidget(title)
 
-        spd_card, spd_lay = self._make_card("Скорость анимации")
+        spd_card, spd_lay = self._make_card("anim_speed")
         self.slider_speed, self.label_speed = self._make_slider_row(
-            spd_lay, "Скорость", 0, 100, 60, self._on_speed_changed, suffix="%", label_width=112
+            spd_lay, "speed", 0, 100, 60, self._on_speed_changed, suffix="%", label_width=112
         )
         layout.addWidget(spd_card)
 
-        ef_card, ef_lay = self._make_card("Встроенные режимы")
+        ef_card, ef_lay = self._make_card("builtin_modes")
         self._effects_scroll = QScrollArea()
         self._effects_scroll.setWidgetResizable(True)
         self._effects_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -892,42 +916,43 @@ class MainWindow(QMainWindow):
             if w is not None:
                 w.deleteLater()
         self._effect_buttons.clear()
-        effects = get_effects(proto)
-        for idx, (name, mode_id) in enumerate(effects.items()):
+        effects = get_localized_effects(proto, self._lang)
+        for idx, (name, mode_id) in enumerate(effects):
             btn = QPushButton(name)
             btn.setObjectName("effectBtn")
             btn.setCheckable(True)
+            btn.setChecked(self._active_mode_key == "effect" and self._active_effect_id == mode_id)
             btn.setMinimumWidth(0)
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            btn.clicked.connect(lambda _=False, m=mode_id, b=btn, n=name: self._apply_effect(m, b, n))
+            btn.clicked.connect(lambda _=False, m=mode_id, b=btn: self._apply_effect(m, b))
             self._effects_grid.addWidget(btn, idx // 2, idx % 2)
-            self._effect_buttons.append(btn)
+            self._effect_buttons.append((btn, mode_id))
 
     def _on_protocol_changed(self, proto: str) -> None:
         self._rebuild_effects_grid(proto)
 
     def _build_ambilight_page(self) -> QWidget:
-        page, layout = self._make_scroll_page("Экран")
+        page, layout = self._make_scroll_page("page_screen")
 
         amb_cfg = self.cfg.get("ambilight", {})
 
-        ctrl_card, ctrl_lay = self._make_card("Захват экрана")
+        ctrl_card, ctrl_lay = self._make_card("screen_capture")
         mon_row = QHBoxLayout()
         mon_row.setSpacing(8)
-        mon_lbl = QLabel("Монитор")
+        mon_lbl = self._bind_text(QLabel(), "monitor")
         mon_lbl.setFixedWidth(128)
         self.monitor_combo = self._configure_combo(QComboBox())
         refresh_mon_btn = QPushButton()
         refresh_mon_btn.setObjectName("iconBtn")
-        refresh_mon_btn.setToolTip("Обновить список мониторов")
+        self._bind_tooltip(refresh_mon_btn, "refresh_monitors_tip")
         refresh_mon_btn.setIcon(make_nav_icon("refresh", "#a1a1a6", 15))
-        refresh_mon_btn.clicked.connect(self._populate_monitors)
+        refresh_mon_btn.clicked.connect(lambda _=False: self._populate_monitors(preserve_selection=True))
         mon_row.addWidget(mon_lbl)
         mon_row.addWidget(self.monitor_combo, 1)
         mon_row.addWidget(refresh_mon_btn)
         ctrl_lay.addLayout(mon_row)
 
-        self._populate_monitors()
+        self._populate_monitors(preserve_selection=False)
         saved_mon = int(amb_cfg.get("monitor", 1))
         for i in range(self.monitor_combo.count()):
             if self.monitor_combo.itemData(i) == saved_mon:
@@ -937,33 +962,29 @@ class MainWindow(QMainWindow):
 
         zone_row = QHBoxLayout()
         zone_row.setSpacing(8)
-        zone_lbl = QLabel("Зона захвата")
+        zone_lbl = self._bind_text(QLabel(), "capture_zone")
         zone_lbl.setFixedWidth(128)
         self.zone_combo = self._configure_combo(QComboBox())
-        for key, label in CAPTURE_ZONES.items():
-            self.zone_combo.addItem(label, key)
-        z_idx = self.zone_combo.findData(amb_cfg.get("zone", "edges"))
-        if z_idx >= 0:
-            self.zone_combo.setCurrentIndex(z_idx)
+        self._populate_zone_combo(initial_key=str(amb_cfg.get("zone", "edges")))
         self.zone_combo.currentIndexChanged.connect(self._on_ambilight_params_changed)
         zone_row.addWidget(zone_lbl)
         zone_row.addWidget(self.zone_combo, 1)
         ctrl_lay.addLayout(zone_row)
 
-        self.ambilight_btn = QPushButton("Запустить Ambilight")
+        self.ambilight_btn = QPushButton(self._t("start_ambilight"))
         self.ambilight_btn.setObjectName("primaryBtn")
         self.ambilight_btn.setFixedHeight(36)
         self.ambilight_btn.clicked.connect(self._toggle_ambilight)
         ctrl_lay.addWidget(self.ambilight_btn)
         layout.addWidget(ctrl_card)
 
-        tune_card, tune_lay = self._make_card("Параметры цветопередачи")
+        tune_card, tune_lay = self._make_card("color_params")
         self.slider_fps, self.label_fps = self._make_slider_row(
-            tune_lay, "Частота", 5, 25, int(amb_cfg.get("fps", 20)), self._on_ambilight_params_changed, suffix=" FPS"
+            tune_lay, "fps", 5, 25, int(amb_cfg.get("fps", 20)), self._on_ambilight_params_changed, suffix=" FPS"
         )
         self.slider_smooth, self.label_smooth = self._make_slider_row(
             tune_lay,
-            "Плавность",
+            "smoothing",
             0,
             90,
             int(float(amb_cfg.get("smoothing", 0.35)) * 100),
@@ -972,7 +993,7 @@ class MainWindow(QMainWindow):
         )
         self.slider_sat, self.label_sat = self._make_slider_row(
             tune_lay,
-            "Насыщенность",
+            "saturation",
             50,
             250,
             int(float(amb_cfg.get("saturation", 1.45)) * 100),
@@ -981,7 +1002,7 @@ class MainWindow(QMainWindow):
         )
         self.slider_amb_br, self.label_amb_br = self._make_slider_row(
             tune_lay,
-            "Яркость",
+            "brightness",
             10,
             100,
             int(float(amb_cfg.get("brightness", 1.0)) * 100),
@@ -990,7 +1011,7 @@ class MainWindow(QMainWindow):
         )
         self.slider_amb_min, self.label_amb_min = self._make_slider_row(
             tune_lay,
-            "Мин. яркость",
+            "min_brightness",
             0,
             30,
             int(float(amb_cfg.get("min_brightness", 0.03)) * 100),
@@ -1002,15 +1023,15 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_audio_page(self) -> QWidget:
-        page, layout = self._make_scroll_page("Музыка")
+        page, layout = self._make_scroll_page("page_music")
 
         aud_cfg = self.cfg.get("audio", {})
 
-        ctrl_card, ctrl_lay = self._make_card("Захват звука (окно или система)")
+        ctrl_card, ctrl_lay = self._make_card("audio_capture")
 
         src_row = QHBoxLayout()
         src_row.setSpacing(8)
-        src_lbl = QLabel("Источник")
+        src_lbl = self._bind_text(QLabel(), "source")
         src_lbl.setFixedWidth(128)
         self.audio_device_combo = self._configure_combo(RefreshableComboBox())
         self.audio_device_combo.before_popup.connect(
@@ -1018,7 +1039,7 @@ class MainWindow(QMainWindow):
         )
         refresh_aud_btn = QPushButton()
         refresh_aud_btn.setObjectName("iconBtn")
-        refresh_aud_btn.setToolTip("Обновить список окон и аудиоустройств")
+        self._bind_tooltip(refresh_aud_btn, "refresh_audio_tip")
         refresh_aud_btn.setIcon(make_nav_icon("refresh", "#a1a1a6", 15))
         refresh_aud_btn.clicked.connect(lambda _=False: self._populate_audio_devices(refresh_devices=True))
         src_row.addWidget(src_lbl)
@@ -1031,16 +1052,10 @@ class MainWindow(QMainWindow):
 
         mode_row = QHBoxLayout()
         mode_row.setSpacing(8)
-        mode_lbl = QLabel("Режим")
+        mode_lbl = self._bind_text(QLabel(), "mode")
         mode_lbl.setFixedWidth(128)
         self.audio_mode_combo = self._configure_combo(QComboBox())
-        for key, label in AUDIO_MODES.items():
-            clean_label = label.replace(" (Рекомендуется)", "")
-            self.audio_mode_combo.addItem(clean_label, key)
-        saved_mode = aud_cfg.get("mode", "kick_flash")
-        idx = self.audio_mode_combo.findData(saved_mode)
-        if idx >= 0:
-            self.audio_mode_combo.setCurrentIndex(idx)
+        self._populate_audio_mode_combo(initial_key=str(aud_cfg.get("mode", "kick_flash")))
         self.audio_mode_combo.currentIndexChanged.connect(self._on_audio_params_changed)
         mode_row.addWidget(mode_lbl)
         mode_row.addWidget(self.audio_mode_combo, 1)
@@ -1048,7 +1063,7 @@ class MainWindow(QMainWindow):
 
         self.slider_sens, self.label_sens = self._make_slider_row(
             ctrl_lay,
-            "Чувствительность",
+            "sensitivity",
             30,
             400,
             int(float(aud_cfg.get("sensitivity", 1.6)) * 100),
@@ -1057,7 +1072,7 @@ class MainWindow(QMainWindow):
         )
         self.slider_react, self.label_react = self._make_slider_row(
             ctrl_lay,
-            "Резкость",
+            "reactivity",
             20,
             100,
             int(float(aud_cfg.get("reactivity", 0.65)) * 100),
@@ -1066,19 +1081,19 @@ class MainWindow(QMainWindow):
         )
         self.slider_aud_br, self.label_aud_br = self._make_slider_row(
             ctrl_lay,
-            "Яркость",
+            "brightness",
             10,
             100,
             int(float(aud_cfg.get("brightness", 1.0)) * 100),
             self._on_audio_params_changed,
             suffix="%",
         )
-        self.chk_aud_fixed_br = QCheckBox("Постоянная яркость (не зависит от громкости)")
+        self.chk_aud_fixed_br = self._bind_text(QCheckBox(), "fixed_brightness")
         self.chk_aud_fixed_br.setChecked(bool(aud_cfg.get("fixed_brightness", False)))
         self.chk_aud_fixed_br.stateChanged.connect(self._on_audio_params_changed)
         ctrl_lay.addWidget(self.chk_aud_fixed_br)
 
-        self.audio_btn = QPushButton("Запустить цветомузыку")
+        self.audio_btn = QPushButton(self._t("start_audio"))
         self.audio_btn.setObjectName("primaryBtn")
         self.audio_btn.setFixedHeight(36)
         self.audio_btn.clicked.connect(self._toggle_audio)
@@ -1088,28 +1103,28 @@ class MainWindow(QMainWindow):
         # Studio 3-band analyzer card
         an_card, an_lay = self._make_card()
         head = QHBoxLayout()
-        an_title = QLabel("Анализатор")
+        an_title = self._bind_text(QLabel(), "analyzer")
         an_title.setObjectName("cardTitle")
         head.addWidget(an_title)
         head.addStretch(1)
         self.beat_dot = StatusDot("#2e2e33")
-        self.beat_label = QLabel("Бит")
+        self.beat_label = self._bind_text(QLabel(), "beat")
         self.beat_label.setObjectName("monoMeta")
         head.addWidget(self.beat_dot)
         head.addWidget(self.beat_label)
         an_lay.addLayout(head)
 
-        self.bar_bass = self._make_band_bar(an_lay, "Бас", "#ededed")
-        self.bar_mid = self._make_band_bar(an_lay, "Средние", "#a1a1a6")
-        self.bar_treble = self._make_band_bar(an_lay, "Верха", "#7c7c82")
+        self.bar_bass = self._make_band_bar(an_lay, "bass", "#ededed")
+        self.bar_mid = self._make_band_bar(an_lay, "mid", "#a1a1a6")
+        self.bar_treble = self._make_band_bar(an_lay, "treble", "#7c7c82")
         layout.addWidget(an_card)
         layout.addStretch(1)
         return page
 
-    def _make_band_bar(self, parent_layout: QVBoxLayout, title: str, color_hex: str) -> QProgressBar:
+    def _make_band_bar(self, parent_layout: QVBoxLayout, title_key: str, color_hex: str) -> QProgressBar:
         row = QHBoxLayout()
         row.setSpacing(12)
-        lbl = QLabel(title)
+        lbl = self._bind_text(QLabel(), title_key)
         lbl.setFixedWidth(72)
         lbl.setStyleSheet("color: #a1a1a6; font-size: 12px;")
         bar = QProgressBar()
@@ -1127,20 +1142,31 @@ class MainWindow(QMainWindow):
         return bar
 
     def _build_settings_page(self) -> QWidget:
-        page, layout = self._make_scroll_page("Настройки")
+        page, layout = self._make_scroll_page("page_settings")
 
-        sys_card, sys_lay = self._make_card("Подключение и система")
+        sys_card, sys_lay = self._make_card("conn_and_sys")
+
+        lang_row = QHBoxLayout()
+        lang_row.setSpacing(8)
+        lang_lbl = self._bind_text(QLabel(), "language")
+        lang_lbl.setFixedWidth(128)
+        self.lang_combo = self._configure_combo(QComboBox())
+        for code, label in LANGUAGES.items():
+            self.lang_combo.addItem(label, code)
+        lang_idx = self.lang_combo.findData(self._lang)
+        if lang_idx >= 0:
+            self.lang_combo.setCurrentIndex(lang_idx)
+        self.lang_combo.currentIndexChanged.connect(self._on_language_changed)
+        lang_row.addWidget(lang_lbl)
+        lang_row.addWidget(self.lang_combo, 1)
+        sys_lay.addLayout(lang_row)
 
         proto_row = QHBoxLayout()
         proto_row.setSpacing(8)
-        proto_lbl = QLabel("Протокол ленты")
+        proto_lbl = self._bind_text(QLabel(), "strip_protocol")
         proto_lbl.setFixedWidth(128)
         self.protocol_combo = self._configure_combo(QComboBox())
-        for key, label in PROTOCOLS.items():
-            self.protocol_combo.addItem(label, key)
-        pr_idx = self.protocol_combo.findData(self.cfg.get("protocol", "auto"))
-        if pr_idx >= 0:
-            self.protocol_combo.setCurrentIndex(pr_idx)
+        self._populate_protocol_combo(initial_key=str(self.cfg.get("protocol", "auto")))
         self.protocol_combo.currentIndexChanged.connect(self._on_protocol_combo_changed)
         proto_row.addWidget(proto_lbl)
         proto_row.addWidget(self.protocol_combo, 1)
@@ -1148,25 +1174,20 @@ class MainWindow(QMainWindow):
 
         ord_row = QHBoxLayout()
         ord_row.setSpacing(8)
-        ord_lbl = QLabel("Порядок цветов")
+        ord_lbl = self._bind_text(QLabel(), "color_order")
         ord_lbl.setFixedWidth(128)
         self.color_order_combo = self._configure_combo(QComboBox())
-        for code in COLOR_ORDERS:
-            label = f"{code} (стандарт)" if code == "RGB" else code
-            self.color_order_combo.addItem(label, code)
-        ord_idx = self.color_order_combo.findData(str(self.cfg.get("color_order", "RGB")).upper())
-        if ord_idx >= 0:
-            self.color_order_combo.setCurrentIndex(ord_idx)
+        self._populate_color_order_combo(initial_key=str(self.cfg.get("color_order", "RGB")).upper())
         self.color_order_combo.currentIndexChanged.connect(self._on_color_order_changed)
         ord_row.addWidget(ord_lbl)
         ord_row.addWidget(self.color_order_combo, 1)
-        for ch_label, ch_rgb, ch_tip in (
-            ("R", (255, 0, 0), "Проверить красный (255, 0, 0)"),
-            ("G", (0, 255, 0), "Проверить зелёный (0, 255, 0)"),
-            ("B", (0, 0, 255), "Проверить синий (0, 0, 255)"),
+        for ch_label, ch_rgb, tip_key in (
+            ("R", (255, 0, 0), "test_red_tip"),
+            ("G", (0, 255, 0), "test_green_tip"),
+            ("B", (0, 0, 255), "test_blue_tip"),
         ):
             tbtn = QPushButton(ch_label)
-            tbtn.setToolTip(ch_tip)
+            self._bind_tooltip(tbtn, tip_key)
             tbtn.setFixedSize(30, 32)
             tbtn.setStyleSheet(
                 "QPushButton { padding: 0; font-family: 'Consolas', monospace; font-size: 12px; font-weight: 600; }"
@@ -1177,60 +1198,56 @@ class MainWindow(QMainWindow):
 
         pv_row = QHBoxLayout()
         pv_row.setSpacing(8)
-        pv_lbl = QLabel("Команда питания")
+        pv_lbl = self._bind_text(QLabel(), "power_cmd")
         pv_lbl.setFixedWidth(128)
         self.power_variant_combo = self._configure_combo(QComboBox())
-        self.power_variant_combo.addItem("Стандарт (7E 04 04)", "standard")
-        self.power_variant_combo.addItem("Альтернативный (7E 07 04)", "alt")
-        pv_idx = self.power_variant_combo.findData(self.cfg.get("power_variant", "standard"))
-        if pv_idx >= 0:
-            self.power_variant_combo.setCurrentIndex(pv_idx)
+        self._populate_power_variant_combo(initial_key=str(self.cfg.get("power_variant", "standard")))
         self.power_variant_combo.currentIndexChanged.connect(self._save_settings)
         pv_row.addWidget(pv_lbl)
         pv_row.addWidget(self.power_variant_combo, 1)
         sys_lay.addLayout(pv_row)
 
-        self.chk_auto_connect = QCheckBox("Автоподключение к последней ленте при запуске")
+        self.chk_auto_connect = self._bind_text(QCheckBox(), "chk_auto_connect")
         self.chk_auto_connect.setChecked(bool(self.cfg.get("auto_connect", True)))
         self.chk_auto_connect.stateChanged.connect(self._save_settings)
         sys_lay.addWidget(self.chk_auto_connect)
 
-        self.chk_tray = QCheckBox("Сворачивать в трей при закрытии окна")
+        self.chk_tray = self._bind_text(QCheckBox(), "chk_tray")
         self.chk_tray.setChecked(bool(self.cfg.get("minimize_to_tray", True)))
         self.chk_tray.stateChanged.connect(self._save_settings)
         sys_lay.addWidget(self.chk_tray)
 
-        self.chk_autostart = QCheckBox("Запускать вместе с Windows")
+        self.chk_autostart = self._bind_text(QCheckBox(), "chk_autostart")
         self.chk_autostart.setChecked(get_autostart())
         self.chk_autostart.stateChanged.connect(self._on_autostart_toggled)
         sys_lay.addWidget(self.chk_autostart)
 
-        self.chk_updates = QCheckBox("Проверять обновления при запуске")
+        self.chk_updates = self._bind_text(QCheckBox(), "chk_updates")
         self.chk_updates.setChecked(bool(self.cfg.get("check_updates", True)))
         self.chk_updates.stateChanged.connect(self._save_settings)
         sys_lay.addWidget(self.chk_updates)
         layout.addWidget(sys_card)
 
-        upd_card, upd_lay = self._make_card("Обновления")
+        upd_card, upd_lay = self._make_card("updates_card")
         upd_row = QHBoxLayout()
         upd_row.setSpacing(10)
-        self.update_status_label = QLabel(f"Текущая версия: v{__version__}")
+        self.update_status_label = QLabel(self._t("current_version", version=__version__))
         self.update_status_label.setObjectName("monoMeta")
         self.update_status_label.setWordWrap(True)
         upd_row.addWidget(self.update_status_label, 1)
-        self.check_update_btn = QPushButton("Проверить")
+        self.check_update_btn = self._bind_text(QPushButton(), "btn_check")
         self.check_update_btn.clicked.connect(self._on_check_updates_clicked)
         upd_row.addWidget(self.check_update_btn)
         upd_lay.addLayout(upd_row)
         layout.addWidget(upd_card)
 
-        hk_card, hk_lay = self._make_card("Горячие клавиши")
+        hk_card, hk_lay = self._make_card("hotkeys_card")
         shortcuts = [
-            (["Ctrl", "Alt", "L"], "Включить или выключить ленту"),
-            (["Ctrl", "Alt", "A"], "Запустить или остановить Ambilight"),
-            (["Ctrl", "Alt", "M"], "Запустить или остановить цветомузыку"),
+            (["Ctrl", "Alt", "L"], "hk_power"),
+            (["Ctrl", "Alt", "A"], "hk_ambilight"),
+            (["Ctrl", "Alt", "M"], "hk_audio"),
         ]
-        for keys, desc in shortcuts:
+        for keys, desc_key in shortcuts:
             row = QHBoxLayout()
             row.setSpacing(6)
             caps_wrap = QWidget()
@@ -1244,17 +1261,14 @@ class MainWindow(QMainWindow):
                 caps_lay.addWidget(cap)
             caps_lay.addStretch(1)
             row.addWidget(caps_wrap)
-            desc_lbl = QLabel(desc)
+            desc_lbl = self._bind_text(QLabel(), desc_key)
             desc_lbl.setStyleSheet("color: #a1a1a6;")
             desc_lbl.setWordWrap(True)
             row.addWidget(desc_lbl, 1)
             hk_lay.addLayout(row)
         layout.addWidget(hk_card)
 
-        note = QLabel(
-            "Контроллер BLE поддерживает одно активное подключение одновременно. "
-            "Перед подключением с ПК закройте приложение ленты на телефоне."
-        )
+        note = self._bind_text(QLabel(), "ble_note")
         note.setObjectName("mutedNote")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -1263,22 +1277,125 @@ class MainWindow(QMainWindow):
         return page
 
     # ------------------------------------------------------------------ Helpers
+    def _on_language_changed(self) -> None:
+        code = str(self.lang_combo.currentData() or "ru").lower()
+        self._lang = "en" if code == "en" else "ru"
+        self.cfg["language"] = self._lang
+        save_config(self.cfg)
+        self._retranslate_ui()
+
+    def _retranslate_ui(self) -> None:
+        self.brand_sub.setText(self._t("brand_sub", version=__version__))
+        for btn, _icon_name, text_key in self._nav_buttons:
+            btn.setText(f"  {self._t(text_key)}")
+        for widget, key in self._tr_text_bindings:
+            widget.setText(self._t(key))
+        for widget, key in self._tr_tooltip_bindings:
+            widget.setToolTip(self._t(key))
+
+        self.power_btn.setText(self._t("power_on" if self._power_on else "power_off"))
+        self.ambilight_btn.setText(self._t("stop_ambilight" if self._ambilight_worker is not None else "start_ambilight"))
+        self.audio_btn.setText(self._t("stop_audio" if self._audio_worker is not None else "start_audio"))
+
+        self._populate_monitors(preserve_selection=True)
+        self._populate_zone_combo()
+        self._populate_audio_devices(refresh_devices=False)
+        self._populate_audio_mode_combo()
+        self._populate_protocol_combo()
+        self._populate_color_order_combo()
+        self._populate_power_variant_combo()
+        self._rebuild_effects_grid(self.ble.active_protocol)
+        self._refresh_ble_status_texts()
+        self._refresh_update_texts()
+        self._refresh_led_bar()
+
+    def _current_mode_display(self) -> str:
+        if not self._power_on:
+            return self._t("mode_off")
+        if self._active_mode_key == "effect" and self._active_effect_id is not None:
+            for name, mode_id in get_localized_effects(self.ble.active_protocol, self._lang):
+                if mode_id == self._active_effect_id:
+                    return name
+        return self._t(f"mode_{self._active_mode_key}")
+
     def _refresh_led_bar(self) -> None:
         br = self.slider_brightness.value() if hasattr(self, "slider_brightness") else int(self.cfg.get("brightness", 100))
         self.led_bar.set_state(self._current_rgb, br, self._power_on)
         r, g, b = self._current_rgb
-        mode_txt = self._active_mode_label if self._power_on else "Выкл"
+        mode_txt = self._current_mode_display()
         self.led_meta_label.setText(f"#{r:02X}{g:02X}{b:02X}  ·  {br}%  ·  {mode_txt}")
 
-    def _populate_monitors(self) -> None:
+    def _populate_monitors(self, preserve_selection: bool = True) -> None:
+        prev = self.monitor_combo.currentData() if (preserve_selection and self.monitor_combo.count() > 0) else None
         self.monitor_combo.blockSignals(True)
         self.monitor_combo.clear()
         try:
             for m in list_monitors():
-                self.monitor_combo.addItem(m["label"], m["index"])
+                label = self._t("monitor_fmt", index=m["index"], width=m["width"], height=m["height"])
+                self.monitor_combo.addItem(label, m["index"])
         except Exception:
-            self.monitor_combo.addItem("Монитор 1", 1)
+            self.monitor_combo.addItem(self._t("monitor_fallback"), 1)
+        if prev is not None:
+            idx = self.monitor_combo.findData(prev)
+            if idx >= 0:
+                self.monitor_combo.setCurrentIndex(idx)
         self.monitor_combo.blockSignals(False)
+
+    def _populate_zone_combo(self, initial_key: str | None = None) -> None:
+        want = initial_key if initial_key is not None else self.zone_combo.currentData()
+        self.zone_combo.blockSignals(True)
+        self.zone_combo.clear()
+        for key in CAPTURE_ZONES:
+            self.zone_combo.addItem(self._t(f"zone_{key}"), key)
+        idx = self.zone_combo.findData(want)
+        if idx >= 0:
+            self.zone_combo.setCurrentIndex(idx)
+        self.zone_combo.blockSignals(False)
+
+    def _populate_audio_mode_combo(self, initial_key: str | None = None) -> None:
+        want = initial_key if initial_key is not None else self.audio_mode_combo.currentData()
+        self.audio_mode_combo.blockSignals(True)
+        self.audio_mode_combo.clear()
+        for key in AUDIO_MODES:
+            self.audio_mode_combo.addItem(self._t(f"audio_mode_{key}"), key)
+        idx = self.audio_mode_combo.findData(want)
+        if idx >= 0:
+            self.audio_mode_combo.setCurrentIndex(idx)
+        self.audio_mode_combo.blockSignals(False)
+
+    def _populate_protocol_combo(self, initial_key: str | None = None) -> None:
+        want = initial_key if initial_key is not None else self.protocol_combo.currentData()
+        self.protocol_combo.blockSignals(True)
+        self.protocol_combo.clear()
+        for key in PROTOCOLS:
+            self.protocol_combo.addItem(self._t(f"proto_{key}"), key)
+        idx = self.protocol_combo.findData(want)
+        if idx >= 0:
+            self.protocol_combo.setCurrentIndex(idx)
+        self.protocol_combo.blockSignals(False)
+
+    def _populate_color_order_combo(self, initial_key: str | None = None) -> None:
+        want = initial_key if initial_key is not None else self.color_order_combo.currentData()
+        self.color_order_combo.blockSignals(True)
+        self.color_order_combo.clear()
+        for code in COLOR_ORDERS:
+            label = self._t("color_order_std", code=code) if code == "RGB" else code
+            self.color_order_combo.addItem(label, code)
+        idx = self.color_order_combo.findData(want)
+        if idx >= 0:
+            self.color_order_combo.setCurrentIndex(idx)
+        self.color_order_combo.blockSignals(False)
+
+    def _populate_power_variant_combo(self, initial_key: str | None = None) -> None:
+        want = initial_key if initial_key is not None else self.power_variant_combo.currentData()
+        self.power_variant_combo.blockSignals(True)
+        self.power_variant_combo.clear()
+        self.power_variant_combo.addItem(self._t("power_std"), "standard")
+        self.power_variant_combo.addItem(self._t("power_alt"), "alt")
+        idx = self.power_variant_combo.findData(want)
+        if idx >= 0:
+            self.power_variant_combo.setCurrentIndex(idx)
+        self.power_variant_combo.blockSignals(False)
 
     def _populate_audio_devices(self, initial: bool = False, refresh_devices: bool = True) -> None:
         prev_data = self.audio_device_combo.currentData() if (not initial and self.audio_device_combo.count() > 0) else None
@@ -1294,18 +1411,18 @@ class MainWindow(QMainWindow):
         if has_process_capture():
             for win_info in list_audio_windows():
                 self.audio_device_combo.addItem(
-                    f"Окно: {win_info['label']}",
+                    self._t("source_window_prefix", label=win_info["label"]),
                     {"kind": "pid", "pid": win_info["pid"], "exe": win_info["exe"]},
                 )
 
         # 2. System-wide fallback devices
         self.audio_device_combo.addItem(
-            "Вся система (по умолчанию)",
+            self._t("source_system_default"),
             {"kind": "device", "index": None},
         )
         for dev in self._cached_loopback_devices:
             self.audio_device_combo.addItem(
-                f"Система: {dev['name']}",
+                self._t("source_system_prefix", name=dev["name"]),
                 {"kind": "device", "index": dev["index"]},
             )
 
@@ -1327,7 +1444,6 @@ class MainWindow(QMainWindow):
                 break
 
         if selected < 0:
-            # Default to "Вся система (по умолчанию)" if saved app isn't open
             for i in range(self.audio_device_combo.count()):
                 d = self.audio_device_combo.itemData(i)
                 if isinstance(d, dict) and d.get("kind") == "device" and d.get("index") is None:
@@ -1343,25 +1459,25 @@ class MainWindow(QMainWindow):
         self.tray.setToolTip("LotusLamp X")
         menu = QMenu()
 
-        act_show = QAction("Открыть окно", self)
+        act_show = self._bind_text(QAction(self), "tray_open")
         act_show.triggered.connect(self._restore_from_tray)
         menu.addAction(act_show)
         menu.addSeparator()
 
-        act_power = QAction("Вкл / Выкл ленту", self)
+        act_power = self._bind_text(QAction(self), "tray_power")
         act_power.triggered.connect(self._toggle_power)
         menu.addAction(act_power)
 
-        act_ambi = QAction("Ambilight", self)
+        act_ambi = self._bind_text(QAction(self), "tray_ambilight")
         act_ambi.triggered.connect(self._toggle_ambilight)
         menu.addAction(act_ambi)
 
-        act_audio = QAction("Цветомузыка", self)
+        act_audio = self._bind_text(QAction(self), "tray_audio")
         act_audio.triggered.connect(self._toggle_audio)
         menu.addAction(act_audio)
         menu.addSeparator()
 
-        act_quit = QAction("Выход", self)
+        act_quit = self._bind_text(QAction(self), "tray_quit")
         act_quit.triggered.connect(self._quit_app)
         menu.addAction(act_quit)
 
@@ -1407,8 +1523,8 @@ class MainWindow(QMainWindow):
         if not isinstance(data, dict) or not data.get("address"):
             QMessageBox.information(
                 self,
-                "Нет устройства",
-                "Нажмите «Поиск» и выберите контроллер ленты в списке.",
+                self._t("no_device_title"),
+                self._t("no_device_msg"),
             )
             return
         addr = data["address"]
@@ -1418,9 +1534,18 @@ class MainWindow(QMainWindow):
         save_config(self.cfg)
         self.ble.connect(addr, name)
 
+    def _refresh_ble_status_texts(self) -> None:
+        self.status_label.setText(translate_ble_message(self._last_ble_message, self._lang))
+        if self._connected:
+            self.connect_btn.setText(self._t("btn_disconnect"))
+        elif self._ble_busy:
+            self.connect_btn.setText(self._t("btn_connecting"))
+        else:
+            self.connect_btn.setText(self._t("btn_connect"))
+
     def _on_ble_status(self, connected: bool, message: str) -> None:
         self._connected = connected
-        self.status_label.setText(message)
+        self._last_ble_message = message
         lower = message.lower()
         is_busy = (
             (not connected)
@@ -1428,31 +1553,33 @@ class MainWindow(QMainWindow):
             and ("не удалось" not in lower)
             and ("ошибка" not in lower)
         )
+        self._ble_busy = is_busy
         if connected:
             self.status_dot.set_color("#4cc38a")
             self.status_label.setToolTip("")
             self.connect_btn.setEnabled(True)
-            self.connect_btn.setText("Отключить")
             self.connect_btn.setObjectName("dangerBtn")
         elif is_busy:
             self.status_dot.set_color("#d99b26")
             self.connect_btn.setEnabled(False)
-            self.connect_btn.setText("Подключение")
             self.connect_btn.setObjectName("primaryBtn")
         else:
             is_err = "ошибка" in lower or "не удалось" in lower or "несовместим" in lower
             self.status_dot.set_color("#e5484d" if is_err else "#7c7c82")
             self.connect_btn.setEnabled(True)
-            self.connect_btn.setText("Подключить")
             self.connect_btn.setObjectName("primaryBtn")
+        self._refresh_ble_status_texts()
         self.connect_btn.style().unpolish(self.connect_btn)
         self.connect_btn.style().polish(self.connect_btn)
 
     def _on_error(self, message: str) -> None:
         self.scan_btn.setEnabled(True)
         self.connect_btn.setEnabled(True)
-        self.status_label.setToolTip(message)
-        self.status_label.setText(message.splitlines()[0])
+        self._ble_busy = False
+        self._last_ble_message = message.splitlines()[0] if message else ""
+        translated_full = translate_ble_message(message, self._lang)
+        self.status_label.setToolTip(translated_full)
+        self.status_label.setText(translate_ble_message(self._last_ble_message, self._lang))
 
     # ------------------------------------------------------------------ Strip controls
     def _toggle_power(self) -> None:
@@ -1460,17 +1587,18 @@ class MainWindow(QMainWindow):
         variant = self.power_variant_combo.currentData() or "standard"
         self.ble.set_power(self._power_on, variant=variant)
         if self._power_on:
-            self.power_btn.setText(" Включена")
+            self.power_btn.setText(self._t("power_on"))
             self.power_btn.setIcon(make_nav_icon("power", "#ededed", 14))
         else:
             self._stop_ambilight()
             self._stop_audio()
-            self.power_btn.setText(" Выключена")
+            self.power_btn.setText(self._t("power_off"))
             self.power_btn.setIcon(make_nav_icon("power", "#7c7c82", 14))
         self._refresh_led_bar()
 
     def _clear_effect_selection(self) -> None:
-        for b in self._effect_buttons:
+        self._active_effect_id = None
+        for b, _mode_id in self._effect_buttons:
             b.setChecked(False)
 
     def _apply_manual_color(self, r: int, g: int, b: int) -> None:
@@ -1478,9 +1606,9 @@ class MainWindow(QMainWindow):
         self._stop_audio()
         self._clear_effect_selection()
         self._power_on = True
-        self.power_btn.setText(" Включена")
+        self.power_btn.setText(self._t("power_on"))
         self.power_btn.setIcon(make_nav_icon("power", "#ededed", 14))
-        self._active_mode_label = "Цвет"
+        self._active_mode_key = "color"
         self._current_rgb = (r, g, b)
         self._updating_sliders = True
         self.slider_r.setValue(r)
@@ -1499,7 +1627,7 @@ class MainWindow(QMainWindow):
         self._stop_ambilight()
         self._stop_audio()
         self._clear_effect_selection()
-        self._active_mode_label = "Цвет"
+        self._active_mode_key = "color"
         r = self.slider_r.value()
         g = self.slider_g.value()
         b = self.slider_b.value()
@@ -1512,7 +1640,7 @@ class MainWindow(QMainWindow):
 
     def _open_color_dialog(self) -> None:
         initial = QColor(self.slider_r.value(), self.slider_g.value(), self.slider_b.value())
-        color = QColorDialog.getColor(initial, self, "Выбор цвета")
+        color = QColorDialog.getColor(initial, self, self._t("color_dialog_title"))
         if color.isValid():
             self._apply_manual_color(color.red(), color.green(), color.blue())
 
@@ -1523,12 +1651,13 @@ class MainWindow(QMainWindow):
         save_config(self.cfg)
         self._refresh_led_bar()
 
-    def _apply_effect(self, mode_id: int, clicked_btn: QPushButton, name: str) -> None:
+    def _apply_effect(self, mode_id: int, clicked_btn: QPushButton) -> None:
         self._stop_ambilight()
         self._stop_audio()
-        for b in self._effect_buttons:
+        for b, _mid in self._effect_buttons:
             b.setChecked(b is clicked_btn)
-        self._active_mode_label = name
+        self._active_mode_key = "effect"
+        self._active_effect_id = mode_id
         self._refresh_led_bar()
         self.ble.set_effect(mode_id)
 
@@ -1546,9 +1675,9 @@ class MainWindow(QMainWindow):
         self._stop_audio()
         self._clear_effect_selection()
         self._power_on = True
-        self.power_btn.setText(" Включена")
+        self.power_btn.setText(self._t("power_on"))
         self.power_btn.setIcon(make_nav_icon("power", "#ededed", 14))
-        self._active_mode_label = "Ambilight"
+        self._active_mode_key = "ambilight"
 
         mon_idx = self.monitor_combo.currentData() or 1
         zone = self.zone_combo.currentData() or "edges"
@@ -1570,7 +1699,7 @@ class MainWindow(QMainWindow):
             min_brightness=min_brightness,
         )
         self._ambilight_worker.start()
-        self.ambilight_btn.setText("Остановить Ambilight")
+        self.ambilight_btn.setText(self._t("stop_ambilight"))
         self.ambilight_btn.setObjectName("dangerBtn")
         self.ambilight_btn.style().unpolish(self.ambilight_btn)
         self.ambilight_btn.style().polish(self.ambilight_btn)
@@ -1580,12 +1709,12 @@ class MainWindow(QMainWindow):
         if self._ambilight_worker is not None:
             self._ambilight_worker.stop()
             self._ambilight_worker = None
-            self.ambilight_btn.setText("Запустить Ambilight")
+            self.ambilight_btn.setText(self._t("start_ambilight"))
             self.ambilight_btn.setObjectName("primaryBtn")
             self.ambilight_btn.style().unpolish(self.ambilight_btn)
             self.ambilight_btn.style().polish(self.ambilight_btn)
-            if self._active_mode_label == "Ambilight":
-                self._active_mode_label = "Цвет"
+            if self._active_mode_key == "ambilight":
+                self._active_mode_key = "color"
                 self._refresh_led_bar()
 
     def _on_ambilight_color(self, r: int, g: int, b: int) -> None:
@@ -1633,9 +1762,9 @@ class MainWindow(QMainWindow):
         self._stop_ambilight()
         self._clear_effect_selection()
         self._power_on = True
-        self.power_btn.setText(" Включена")
+        self.power_btn.setText(self._t("power_on"))
         self.power_btn.setIcon(make_nav_icon("power", "#ededed", 14))
-        self._active_mode_label = "Музыка"
+        self._active_mode_key = "music"
 
         mode = self.audio_mode_combo.currentData() or "kick_flash"
         sens = self.slider_sens.value() / 100.0
@@ -1660,7 +1789,7 @@ class MainWindow(QMainWindow):
             target_pid=target_pid,
         )
         self._audio_worker.start()
-        self.audio_btn.setText("Остановить цветомузыку")
+        self.audio_btn.setText(self._t("stop_audio"))
         self.audio_btn.setObjectName("dangerBtn")
         self.audio_btn.style().unpolish(self.audio_btn)
         self.audio_btn.style().polish(self.audio_btn)
@@ -1674,12 +1803,12 @@ class MainWindow(QMainWindow):
             self.bar_mid.setValue(0)
             self.bar_treble.setValue(0)
             self.beat_dot.set_color("#2e2e33")
-            self.audio_btn.setText("Запустить цветомузыку")
+            self.audio_btn.setText(self._t("start_audio"))
             self.audio_btn.setObjectName("primaryBtn")
             self.audio_btn.style().unpolish(self.audio_btn)
             self.audio_btn.style().polish(self.audio_btn)
-            if self._active_mode_label == "Музыка":
-                self._active_mode_label = "Цвет"
+            if self._active_mode_key == "music":
+                self._active_mode_key = "color"
                 self._refresh_led_bar()
 
     def _on_audio_color(self, r: int, g: int, b: int) -> None:
@@ -1756,40 +1885,65 @@ class MainWindow(QMainWindow):
         self.cfg["check_updates"] = self.chk_updates.isChecked()
         save_config(self.cfg)
 
+    def _refresh_update_texts(self) -> None:
+        kind, payload = self._update_state
+        if kind == "checking":
+            self.update_status_label.setText(self._t("checking_updates"))
+        elif kind == "error":
+            self.update_status_label.setText(self._t("update_check_error", err=payload))
+        elif kind == "available" and self._pending_update is not None:
+            latest = self._pending_update.latest_version
+            self.update_status_label.setText(
+                self._t("update_available_status", latest=latest, current=__version__)
+            )
+            self.update_banner_label.setText(self._t("update_available_banner", latest=latest))
+        elif kind == "up_to_date":
+            self.update_status_label.setText(self._t("update_up_to_date", version=__version__))
+        elif kind == "download_msg":
+            self.update_status_label.setText(translate_ble_message(payload, self._lang))
+        else:
+            self.update_status_label.setText(self._t("current_version", version=__version__))
+        self.update_install_btn.setText(self._t("btn_downloading" if self._update_downloading else "btn_update"))
+
     def _on_check_updates_clicked(self) -> None:
         self._manual_update_check = True
         self.check_update_btn.setEnabled(False)
-        self.update_status_label.setText("Проверка обновлений...")
+        self._update_state = ("checking", "")
+        self._refresh_update_texts()
         check_for_updates_async(lambda info, err: self.sig_update_result.emit(info, err))
 
     def _on_update_result(self, info: UpdateInfo | None, err: str | None) -> None:
         self.check_update_btn.setEnabled(True)
         if err:
             if self._manual_update_check:
-                self.update_status_label.setText(f"Ошибка проверки: {err}")
+                self._update_state = ("error", str(err))
+                self._refresh_update_texts()
             return
         if info is not None:
             self._pending_update = info
-            self.update_status_label.setText(f"Доступна v{info.latest_version} (установлена v{__version__})")
-            self.update_banner_label.setText(f"Доступно обновление LotusLamp X v{info.latest_version}")
+            self._update_state = ("available", info.latest_version)
+            self._refresh_update_texts()
             self.update_banner.show()
         else:
-            self.update_status_label.setText(f"Версия v{__version__} — актуальна")
+            self._update_state = ("up_to_date", "")
+            self._refresh_update_texts()
 
     def _on_install_update_clicked(self) -> None:
         if self._pending_update is None:
             return
+        self._update_downloading = True
         self.update_install_btn.setEnabled(False)
-        self.update_install_btn.setText("Загрузка...")
+        self._refresh_update_texts()
         download_and_launch_update(
             self._pending_update,
             on_done=lambda ok, msg: self.sig_update_download.emit(ok, msg),
         )
 
     def _on_update_download_done(self, ok: bool, message: str) -> None:
+        self._update_downloading = False
         self.update_install_btn.setEnabled(True)
-        self.update_install_btn.setText("Обновить")
-        self.update_status_label.setText(message)
+        self._update_state = ("download_msg", message)
+        self._refresh_update_texts()
         if ok and self._pending_update and self._pending_update.installer_url:
             self._quit_app()
 
@@ -1831,7 +1985,7 @@ class MainWindow(QMainWindow):
             self.hide()
             self.tray.showMessage(
                 "LotusLamp X",
-                "Свернуто в трей. Горячие клавиши продолжают работать.",
+                self._t("tray_minimized_msg"),
                 QSystemTrayIcon.MessageIcon.Information,
                 2000,
             )
