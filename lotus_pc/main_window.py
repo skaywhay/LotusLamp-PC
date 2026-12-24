@@ -91,6 +91,9 @@ QLabel#sidebarSection {
     font-size: 12px;
     font-weight: 500;
 }
+#sidebar QPushButton {
+    padding: 0 8px;
+}
 QPushButton#navBtn {
     background-color: transparent;
     color: #a1a1a6;
@@ -467,8 +470,8 @@ class MainWindow(QMainWindow):
         self._effect_buttons: list[QPushButton] = []
 
         self.setWindowTitle("LotusLamp X")
-        self.setMinimumSize(740, 540)
-        self.resize(780, 580)
+        self.setMinimumSize(680, 500)
+        self.resize(800, 620)
         self._icon = build_app_icon()
         self.setWindowIcon(self._icon)
         self.setStyleSheet(STUDIO_QSS)
@@ -532,7 +535,7 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QFrame:
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(212)
+        sidebar.setFixedWidth(220)
 
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -594,8 +597,7 @@ class MainWindow(QMainWindow):
         dock_lbl.setObjectName("sidebarSection")
         dock.addWidget(dock_lbl)
 
-        self.device_combo = QComboBox()
-        self.device_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.device_combo = self._configure_combo(QComboBox(), min_chars=8)
         dock.addWidget(self.device_combo)
 
         status_row = QHBoxLayout()
@@ -604,12 +606,13 @@ class MainWindow(QMainWindow):
         self.status_label = QLabel("Не подключено")
         self.status_label.setObjectName("mutedNote")
         self.status_label.setWordWrap(True)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         status_row.addWidget(self.status_dot, 0, Qt.AlignmentFlag.AlignTop)
         status_row.addWidget(self.status_label, 1)
         dock.addLayout(status_row)
 
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
+        btn_row.setSpacing(6)
         self.scan_btn = QPushButton("Поиск")
         self.scan_btn.clicked.connect(self._on_scan_clicked)
         btn_row.addWidget(self.scan_btn)
@@ -644,6 +647,7 @@ class MainWindow(QMainWindow):
         meta_row.setSpacing(12)
         self.led_meta_label = QLabel("#FF5000  ·  100%  ·  Цвет")
         self.led_meta_label.setObjectName("monoMeta")
+        self.led_meta_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         meta_row.addWidget(self.led_meta_label, 1)
 
         self.power_btn = QPushButton(" Включена")
@@ -673,6 +677,7 @@ class MainWindow(QMainWindow):
         ub_lay.setSpacing(10)
         self.update_banner_label = QLabel("")
         self.update_banner_label.setStyleSheet("color: #ededed; font-size: 12px;")
+        self.update_banner_label.setWordWrap(True)
         ub_lay.addWidget(self.update_banner_label, 1)
         self.update_install_btn = QPushButton("Обновить")
         self.update_install_btn.setObjectName("primaryBtn")
@@ -698,6 +703,37 @@ class MainWindow(QMainWindow):
             self._populate_audio_devices(refresh_devices=False)
 
     # ------------------------------------------------------------------ Pages
+    def _configure_combo(self, combo: QComboBox, min_chars: int = 10) -> QComboBox:
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(min_chars)
+        combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        combo.view().setTextElideMode(Qt.TextElideMode.ElideRight)
+        return combo
+
+    def _make_scroll_page(self, page_title: str) -> tuple[QWidget, QVBoxLayout]:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(12)
+
+        title = QLabel(page_title)
+        title.setObjectName("pageTitle")
+        outer.addWidget(title)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
+        layout.setContentsMargins(0, 0, 6, 0)
+        layout.setSpacing(12)
+
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
+        return page, layout
+
     def _make_card(self, title: str | None = None) -> tuple[QFrame, QVBoxLayout]:
         card = QFrame()
         card.setObjectName("card")
@@ -719,7 +755,7 @@ class MainWindow(QMainWindow):
         initial: int,
         slot,
         suffix: str = "",
-        label_width: int = 148,
+        label_width: int = 128,
     ) -> tuple[QSlider, QLabel]:
         row = QHBoxLayout()
         row.setSpacing(12)
@@ -745,42 +781,46 @@ class MainWindow(QMainWindow):
         return slider, val_lbl
 
     def _build_color_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
-
-        title = QLabel("Цвет")
-        title.setObjectName("pageTitle")
-        layout.addWidget(title)
+        page, layout = self._make_scroll_page("Цвет")
 
         # Card 1: Swatches
-        sw_card, sw_lay = self._make_card("Быстрые цвета")
-        sw_row = QHBoxLayout()
-        sw_row.setSpacing(8)
-        for name, rgb in PRESET_COLORS:
-            btn = QPushButton()
-            btn.setToolTip(name)
-            btn.setFixedSize(32, 32)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _=False, c=rgb: self._apply_manual_color(*c))
-            sw_row.addWidget(btn)
-            self._swatch_buttons.append((btn, rgb))
-        sw_row.addStretch(1)
+        sw_card, sw_lay = self._make_card()
+        sw_head = QHBoxLayout()
+        sw_head.setSpacing(8)
+        sw_title = QLabel("Быстрые цвета")
+        sw_title.setObjectName("cardTitle")
+        sw_head.addWidget(sw_title)
+        sw_head.addStretch(1)
 
         pick_btn = QPushButton("Палитра")
-        pick_btn.setFixedHeight(32)
+        pick_btn.setFixedHeight(28)
         pick_btn.clicked.connect(self._open_color_dialog)
-        sw_row.addWidget(pick_btn)
-        sw_lay.addLayout(sw_row)
+        sw_head.addWidget(pick_btn)
+        sw_lay.addLayout(sw_head)
+
+        sw_grid = QGridLayout()
+        sw_grid.setContentsMargins(0, 0, 0, 0)
+        sw_grid.setHorizontalSpacing(8)
+        sw_grid.setVerticalSpacing(8)
+        for idx, (name, rgb) in enumerate(PRESET_COLORS):
+            btn = QPushButton()
+            btn.setToolTip(name)
+            btn.setFixedHeight(32)
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, c=rgb: self._apply_manual_color(*c))
+            sw_grid.addWidget(btn, idx // 5, idx % 5)
+            self._swatch_buttons.append((btn, rgb))
+        sw_lay.addLayout(sw_grid)
         layout.addWidget(sw_card)
 
         # Card 2: RGB channels & Brightness
         ch_card, ch_lay = self._make_card("Каналы и яркость")
         r, g, b = self._current_rgb
-        self.slider_r, self.label_r = self._make_slider_row(ch_lay, "Красный", 0, 255, r, self._on_rgb_slider, label_width=132)
-        self.slider_g, self.label_g = self._make_slider_row(ch_lay, "Зелёный", 0, 255, g, self._on_rgb_slider, label_width=132)
-        self.slider_b, self.label_b = self._make_slider_row(ch_lay, "Синий", 0, 255, b, self._on_rgb_slider, label_width=132)
+        self.slider_r, self.label_r = self._make_slider_row(ch_lay, "Красный", 0, 255, r, self._on_rgb_slider, label_width=112)
+        self.slider_g, self.label_g = self._make_slider_row(ch_lay, "Зелёный", 0, 255, g, self._on_rgb_slider, label_width=112)
+        self.slider_b, self.label_b = self._make_slider_row(ch_lay, "Синий", 0, 255, b, self._on_rgb_slider, label_width=112)
 
         sep = QFrame()
         sep.setObjectName("hairline")
@@ -794,7 +834,7 @@ class MainWindow(QMainWindow):
             int(self.cfg.get("brightness", 100)),
             self._on_brightness_changed,
             suffix="%",
-            label_width=132,
+            label_width=112,
         )
         layout.addWidget(ch_card)
         layout.addStretch(1)
@@ -825,13 +865,15 @@ class MainWindow(QMainWindow):
 
         spd_card, spd_lay = self._make_card("Скорость анимации")
         self.slider_speed, self.label_speed = self._make_slider_row(
-            spd_lay, "Скорость", 0, 100, 60, self._on_speed_changed, suffix="%", label_width=132
+            spd_lay, "Скорость", 0, 100, 60, self._on_speed_changed, suffix="%", label_width=112
         )
         layout.addWidget(spd_card)
 
         ef_card, ef_lay = self._make_card("Встроенные режимы")
         self._effects_scroll = QScrollArea()
         self._effects_scroll.setWidgetResizable(True)
+        self._effects_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._effects_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._effects_inner = QWidget()
         self._effects_grid = QGridLayout(self._effects_inner)
         self._effects_grid.setContentsMargins(0, 0, 4, 0)
@@ -855,22 +897,17 @@ class MainWindow(QMainWindow):
             btn = QPushButton(name)
             btn.setObjectName("effectBtn")
             btn.setCheckable(True)
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.clicked.connect(lambda _=False, m=mode_id, b=btn, n=name: self._apply_effect(m, b, n))
-            self._effects_grid.addWidget(btn, idx // 3, idx % 3)
+            self._effects_grid.addWidget(btn, idx // 2, idx % 2)
             self._effect_buttons.append(btn)
 
     def _on_protocol_changed(self, proto: str) -> None:
         self._rebuild_effects_grid(proto)
 
     def _build_ambilight_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
-
-        title = QLabel("Экран")
-        title.setObjectName("pageTitle")
-        layout.addWidget(title)
+        page, layout = self._make_scroll_page("Экран")
 
         amb_cfg = self.cfg.get("ambilight", {})
 
@@ -878,8 +915,8 @@ class MainWindow(QMainWindow):
         mon_row = QHBoxLayout()
         mon_row.setSpacing(8)
         mon_lbl = QLabel("Монитор")
-        mon_lbl.setFixedWidth(148)
-        self.monitor_combo = QComboBox()
+        mon_lbl.setFixedWidth(128)
+        self.monitor_combo = self._configure_combo(QComboBox())
         refresh_mon_btn = QPushButton()
         refresh_mon_btn.setObjectName("iconBtn")
         refresh_mon_btn.setToolTip("Обновить список мониторов")
@@ -901,8 +938,8 @@ class MainWindow(QMainWindow):
         zone_row = QHBoxLayout()
         zone_row.setSpacing(8)
         zone_lbl = QLabel("Зона захвата")
-        zone_lbl.setFixedWidth(148)
-        self.zone_combo = QComboBox()
+        zone_lbl.setFixedWidth(128)
+        self.zone_combo = self._configure_combo(QComboBox())
         for key, label in CAPTURE_ZONES.items():
             self.zone_combo.addItem(label, key)
         z_idx = self.zone_combo.findData(amb_cfg.get("zone", "edges"))
@@ -965,14 +1002,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_audio_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
-
-        title = QLabel("Музыка")
-        title.setObjectName("pageTitle")
-        layout.addWidget(title)
+        page, layout = self._make_scroll_page("Музыка")
 
         aud_cfg = self.cfg.get("audio", {})
 
@@ -981,8 +1011,8 @@ class MainWindow(QMainWindow):
         src_row = QHBoxLayout()
         src_row.setSpacing(8)
         src_lbl = QLabel("Источник")
-        src_lbl.setFixedWidth(148)
-        self.audio_device_combo = RefreshableComboBox()
+        src_lbl.setFixedWidth(128)
+        self.audio_device_combo = self._configure_combo(RefreshableComboBox())
         self.audio_device_combo.before_popup.connect(
             lambda: self._populate_audio_devices(refresh_devices=False)
         )
@@ -1002,8 +1032,8 @@ class MainWindow(QMainWindow):
         mode_row = QHBoxLayout()
         mode_row.setSpacing(8)
         mode_lbl = QLabel("Режим")
-        mode_lbl.setFixedWidth(148)
-        self.audio_mode_combo = QComboBox()
+        mode_lbl.setFixedWidth(128)
+        self.audio_mode_combo = self._configure_combo(QComboBox())
         for key, label in AUDIO_MODES.items():
             clean_label = label.replace(" (Рекомендуется)", "")
             self.audio_mode_combo.addItem(clean_label, key)
@@ -1097,29 +1127,15 @@ class MainWindow(QMainWindow):
         return bar
 
     def _build_settings_page(self) -> QWidget:
-        page = QWidget()
-        outer = QVBoxLayout(page)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(12)
-
-        title = QLabel("Настройки")
-        title.setObjectName("pageTitle")
-        outer.addWidget(title)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        inner = QWidget()
-        layout = QVBoxLayout(inner)
-        layout.setContentsMargins(0, 0, 6, 0)
-        layout.setSpacing(12)
+        page, layout = self._make_scroll_page("Настройки")
 
         sys_card, sys_lay = self._make_card("Подключение и система")
 
         proto_row = QHBoxLayout()
         proto_row.setSpacing(8)
         proto_lbl = QLabel("Протокол ленты")
-        proto_lbl.setFixedWidth(148)
-        self.protocol_combo = QComboBox()
+        proto_lbl.setFixedWidth(128)
+        self.protocol_combo = self._configure_combo(QComboBox())
         for key, label in PROTOCOLS.items():
             self.protocol_combo.addItem(label, key)
         pr_idx = self.protocol_combo.findData(self.cfg.get("protocol", "auto"))
@@ -1133,8 +1149,8 @@ class MainWindow(QMainWindow):
         ord_row = QHBoxLayout()
         ord_row.setSpacing(8)
         ord_lbl = QLabel("Порядок цветов")
-        ord_lbl.setFixedWidth(148)
-        self.color_order_combo = QComboBox()
+        ord_lbl.setFixedWidth(128)
+        self.color_order_combo = self._configure_combo(QComboBox())
         for code in COLOR_ORDERS:
             label = f"{code} (стандарт)" if code == "RGB" else code
             self.color_order_combo.addItem(label, code)
@@ -1162,8 +1178,8 @@ class MainWindow(QMainWindow):
         pv_row = QHBoxLayout()
         pv_row.setSpacing(8)
         pv_lbl = QLabel("Команда питания")
-        pv_lbl.setFixedWidth(148)
-        self.power_variant_combo = QComboBox()
+        pv_lbl.setFixedWidth(128)
+        self.power_variant_combo = self._configure_combo(QComboBox())
         self.power_variant_combo.addItem("Стандарт (7E 04 04)", "standard")
         self.power_variant_combo.addItem("Альтернативный (7E 07 04)", "alt")
         pv_idx = self.power_variant_combo.findData(self.cfg.get("power_variant", "standard"))
@@ -1200,6 +1216,7 @@ class MainWindow(QMainWindow):
         upd_row.setSpacing(10)
         self.update_status_label = QLabel(f"Текущая версия: v{__version__}")
         self.update_status_label.setObjectName("monoMeta")
+        self.update_status_label.setWordWrap(True)
         upd_row.addWidget(self.update_status_label, 1)
         self.check_update_btn = QPushButton("Проверить")
         self.check_update_btn.clicked.connect(self._on_check_updates_clicked)
@@ -1217,7 +1234,7 @@ class MainWindow(QMainWindow):
             row = QHBoxLayout()
             row.setSpacing(6)
             caps_wrap = QWidget()
-            caps_wrap.setFixedWidth(148)
+            caps_wrap.setFixedWidth(132)
             caps_lay = QHBoxLayout(caps_wrap)
             caps_lay.setContentsMargins(0, 0, 0, 0)
             caps_lay.setSpacing(4)
@@ -1229,6 +1246,7 @@ class MainWindow(QMainWindow):
             row.addWidget(caps_wrap)
             desc_lbl = QLabel(desc)
             desc_lbl.setStyleSheet("color: #a1a1a6;")
+            desc_lbl.setWordWrap(True)
             row.addWidget(desc_lbl, 1)
             hk_lay.addLayout(row)
         layout.addWidget(hk_card)
@@ -1242,8 +1260,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(note)
         layout.addStretch(1)
 
-        scroll.setWidget(inner)
-        outer.addWidget(scroll, 1)
         return page
 
     # ------------------------------------------------------------------ Helpers
