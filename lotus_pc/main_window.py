@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QLinearGradient, QPainter, QPen
+import colorsys
+
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QColorDialog,
     QComboBox,
@@ -10,15 +13,17 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSlider,
     QStackedWidget,
+    QStyle,
+    QStyleOptionButton,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -33,6 +38,14 @@ from .audio_sync import (
     list_loopback_devices,
 )
 from .ble_controller import BLEController
+from .color_studio import (
+    HexSwatchPreview,
+    HSVColorPad,
+    HueStrip,
+    KelvinBar,
+    UserPresetChip,
+    kelvin_to_rgb,
+)
 from .config import get_autostart, load_config, save_config, set_autostart
 from .hotkeys import HotkeyManager
 from .i18n import LANGUAGES, get_localized_effects, tr, translate_ble_message
@@ -73,7 +86,7 @@ QWidget {
 /* Sidebar */
 QFrame#sidebar {
     background-color: #0f0f10;
-    border-right: 1px solid #242427;
+    border-right: 1px solid #242428;
 }
 QLabel, QCheckBox, QSlider {
     background-color: transparent;
@@ -84,16 +97,16 @@ QLabel#brandTitle {
     font-weight: 600;
 }
 QLabel#brandSub {
-    color: #7c7c82;
+    color: #8a8a91;
     font-size: 12px;
 }
 QLabel#sidebarSection {
-    color: #7c7c82;
+    color: #8a8a91;
     font-size: 12px;
     font-weight: 500;
 }
 #sidebar QPushButton {
-    padding: 0 8px;
+    padding: 0 12px;
 }
 QPushButton#navBtn {
     background-color: transparent;
@@ -112,7 +125,10 @@ QPushButton#navBtn:hover {
 QPushButton#navBtn:checked {
     background-color: #1f1f22;
     color: #ededed;
-    border: 1px solid #2e2e33;
+    border: 1px solid #2e2e34;
+}
+QPushButton#navBtn:focus {
+    border: 1px solid #6c6c75;
 }
 
 /* Cards & headers */
@@ -123,7 +139,7 @@ QFrame#card {
 }
 QLabel#pageTitle {
     color: #ededed;
-    font-size: 18px;
+    font-size: 20px;
     font-weight: 500;
 }
 QLabel#cardTitle {
@@ -131,28 +147,32 @@ QLabel#cardTitle {
     font-size: 12px;
     font-weight: 500;
 }
+QLabel#secondaryText {
+    color: #a1a1a6;
+    font-size: 13px;
+}
 QLabel#mutedNote {
-    color: #7c7c82;
+    color: #8a8a91;
     font-size: 12px;
 }
 QLabel#monoValue {
     color: #a1a1a6;
-    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-family: "Cascadia Mono", "Consolas", monospace;
     font-size: 12px;
 }
 QLabel#monoMeta {
     color: #a1a1a6;
-    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-family: "Cascadia Mono", "Consolas", monospace;
     font-size: 12px;
 }
 QLabel#keycap {
     background-color: #232325;
     color: #ededed;
     border: 1px solid #34343a;
-    border-bottom: 2px solid #2d2d32;
-    border-radius: 5px;
-    padding: 2px 7px;
-    font-family: "Consolas", "Cascadia Mono", monospace;
+    border-bottom: 2px solid #2c2c32;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-family: "Cascadia Mono", "Consolas", monospace;
     font-size: 11px;
     font-weight: 500;
 }
@@ -166,7 +186,7 @@ QFrame#hairline {
 QPushButton {
     background-color: #232325;
     color: #ededed;
-    border: 1px solid #303035;
+    border: 1px solid #303036;
     border-radius: 8px;
     padding: 0 12px;
     min-height: 32px;
@@ -175,10 +195,13 @@ QPushButton {
 }
 QPushButton:hover {
     background-color: #2c2c30;
-    border-color: #3d3d44;
+    border-color: #3f3f47;
 }
 QPushButton:pressed {
-    background-color: #1e1e20;
+    background-color: #1d1d20;
+}
+QPushButton:focus {
+    border-color: #6c6c75;
 }
 QPushButton:disabled {
     background-color: #1c1c1e;
@@ -198,9 +221,12 @@ QPushButton#primaryBtn:hover {
 QPushButton#primaryBtn:pressed {
     background-color: #d8d8dc;
 }
+QPushButton#primaryBtn:focus {
+    border: 1px solid #8a8a91;
+}
 QPushButton#primaryBtn:disabled {
     background-color: #2b2b2f;
-    color: #7c7c82;
+    color: #8a8a91;
     border-color: #2b2b2f;
 }
 QPushButton#dangerBtn {
@@ -212,12 +238,41 @@ QPushButton#dangerBtn {
 QPushButton#dangerBtn:hover {
     background-color: #d6484e;
 }
+QPushButton#dangerBtn:focus {
+    border-color: #f08a8e;
+}
+QPushButton#powerBtn {
+    border-radius: 8px;
+    padding: 0 12px;
+    min-height: 32px;
+    font-size: 13px;
+    font-weight: 500;
+}
+QPushButton#powerBtn[powerOn="true"] {
+    background-color: #232325;
+    color: #ededed;
+    border: 1px solid #3a3a42;
+}
+QPushButton#powerBtn[powerOn="true"]:hover {
+    background-color: #2c2c30;
+    border-color: #484852;
+}
+QPushButton#powerBtn[powerOn="false"] {
+    background-color: #19191b;
+    color: #8a8a91;
+    border: 1px solid #28282d;
+}
+QPushButton#powerBtn[powerOn="false"]:hover {
+    background-color: #232325;
+    color: #ededed;
+    border-color: #383840;
+}
 QPushButton#effectBtn {
     background-color: #202023;
     color: #d4d4d8;
-    border: 1px solid #2a2a2f;
+    border: 1px solid #2a2a30;
     border-radius: 8px;
-    padding: 0 10px;
+    padding: 0 12px;
     min-height: 36px;
     font-size: 12px;
     font-weight: 400;
@@ -225,10 +280,10 @@ QPushButton#effectBtn {
 QPushButton#effectBtn:hover {
     background-color: #28282c;
     color: #ededed;
-    border-color: #38383f;
+    border-color: #3a3a42;
 }
 QPushButton#effectBtn:checked {
-    background-color: #2a2a2e;
+    background-color: #2a2a2f;
     color: #ededed;
     border: 1px solid #ededed;
     font-weight: 500;
@@ -240,51 +295,125 @@ QPushButton#iconBtn {
     min-height: 32px;
     max-height: 32px;
 }
+QPushButton#miniBtn {
+    background-color: #232325;
+    color: #a1a1a6;
+    border: 1px solid #303036;
+    border-radius: 6px;
+    padding: 0 8px;
+    min-height: 24px;
+    max-height: 24px;
+    font-size: 12px;
+    font-weight: 500;
+}
+QPushButton#miniBtn:hover {
+    background-color: #2c2c30;
+    color: #ededed;
+    border-color: #42424a;
+}
+QPushButton#miniBtn:disabled {
+    background-color: #1c1c1e;
+    color: #636369;
+    border-color: #26262a;
+}
+QFrame#presetChip {
+    background-color: #202023;
+    border: 1px solid #2c2c32;
+    border-radius: 8px;
+}
+QFrame#presetChip:hover {
+    background-color: #26262b;
+    border-color: #3c3c44;
+}
+QFrame#presetChip[active="true"] {
+    background-color: #28282d;
+    border: 1px solid #ededed;
+}
+QPushButton#presetRemoveBtn {
+    background-color: transparent;
+    color: #8a8a91;
+    border: none;
+    border-radius: 4px;
+    padding: 0;
+    min-width: 20px;
+    max-width: 20px;
+    min-height: 20px;
+    max-height: 20px;
+    font-size: 14px;
+    font-weight: 400;
+}
+QPushButton#presetRemoveBtn:hover {
+    background-color: #323238;
+    color: #ededed;
+}
 
 /* Inputs */
+QLineEdit {
+    background-color: #232325;
+    color: #ededed;
+    border: 1px solid #303036;
+    border-radius: 8px;
+    padding: 0 10px;
+    min-height: 32px;
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 13px;
+    selection-background-color: #3a3a44;
+}
+QLineEdit:hover {
+    border-color: #42424a;
+}
+QLineEdit:focus {
+    border-color: #6c6c75;
+}
 QComboBox {
     background-color: #232325;
     color: #ededed;
-    border: 1px solid #303035;
+    border: 1px solid #303036;
     border-radius: 8px;
-    padding: 0 10px;
+    padding: 0 28px 0 12px;
     min-height: 32px;
     font-size: 13px;
 }
 QComboBox:hover {
-    border-color: #404047;
+    border-color: #42424a;
+}
+QComboBox:focus {
+    border-color: #6c6c75;
 }
 QComboBox::drop-down {
     subcontrol-origin: padding;
     subcontrol-position: top right;
-    width: 24px;
+    width: 28px;
     border: none;
+    background: transparent;
 }
 QComboBox::down-arrow {
-    width: 0;
-    height: 0;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid #8e8e94;
+    width: 0px;
+    height: 0px;
+    border: none;
 }
 QComboBox QAbstractItemView {
     background-color: #1c1c1f;
     color: #ededed;
-    border: 1px solid #303035;
+    border: 1px solid #303036;
     border-radius: 8px;
-    selection-background-color: #2e2e33;
+    selection-background-color: #2c2c32;
     selection-color: #ffffff;
     padding: 4px;
+    outline: none;
 }
 
 /* Sliders */
+QSlider {
+    border: none;
+}
 QSlider::groove:horizontal {
     height: 4px;
     background: #2b2b30;
     border-radius: 2px;
 }
 QSlider::sub-page:horizontal {
-    background: #8e8e94;
+    background: #8a8a91;
     border-radius: 2px;
 }
 QSlider::handle:horizontal {
@@ -298,10 +427,14 @@ QSlider::handle:horizontal {
 QSlider::handle:horizontal:hover {
     background: #ffffff;
 }
+QSlider::handle:horizontal:pressed {
+    background: #ffffff;
+    border: 2px solid #8a8a91;
+}
 
 /* Checkboxes */
 QCheckBox {
-    spacing: 10px;
+    spacing: 8px;
     color: #ededed;
     font-size: 13px;
 }
@@ -309,15 +442,18 @@ QCheckBox::indicator {
     width: 16px;
     height: 16px;
     border-radius: 4px;
-    border: 1px solid #3a3a40;
+    border: 1px solid #3a3a42;
     background-color: #232325;
 }
 QCheckBox::indicator:hover {
-    border-color: #55555e;
+    border-color: #5a5a64;
+}
+QCheckBox:focus::indicator {
+    border-color: #8a8a91;
 }
 QCheckBox::indicator:checked {
     background-color: #ededed;
-    border: 3px solid #232325;
+    border: 1px solid #ededed;
 }
 
 /* Scrollbar */
@@ -331,18 +467,62 @@ QScrollBar:vertical {
     margin: 2px 0;
 }
 QScrollBar::handle:vertical {
-    background: #2e2e33;
+    background: #2e2e34;
     border-radius: 3px;
     min-height: 24px;
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0;
 }
+
+/* Tray & Context Menu */
+QMenu {
+    background-color: #19191b;
+    color: #ededed;
+    border: 1px solid #2e2e34;
+    border-radius: 8px;
+    padding: 4px;
+}
+QMenu::item {
+    padding: 6px 16px;
+    border-radius: 6px;
+}
+QMenu::item:selected {
+    background-color: #26262b;
+    color: #ededed;
+}
+QMenu::separator {
+    height: 1px;
+    background: #26262a;
+    margin: 4px 8px;
+}
 """
 
 
-class RefreshableComboBox(QComboBox):
-    """QComboBox that refreshes its dynamic entries right before opening the popup."""
+class StudioComboBox(QComboBox):
+    """QComboBox with a crisp 1.5px antialiased vector chevron instead of Qt's border box."""
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = QColor("#ededed") if (self.underMouse() or self.hasFocus()) else QColor("#8a8a91")
+        pen = QPen(color, 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        cx = self.width() - 14.0
+        cy = self.height() * 0.5 + 0.5
+        path = QPainterPath()
+        path.moveTo(cx - 3.5, cy - 1.8)
+        path.lineTo(cx, cy + 1.8)
+        path.lineTo(cx + 3.5, cy - 1.8)
+        p.drawPath(path)
+        p.end()
+
+
+class RefreshableComboBox(StudioComboBox):
+    """StudioComboBox that refreshes its dynamic entries right before opening the popup."""
 
     before_popup = Signal()
 
@@ -351,13 +531,50 @@ class RefreshableComboBox(QComboBox):
         super().showPopup()
 
 
-class StatusDot(QWidget):
-    """Crisp 8px painted indicator dot."""
+class StudioCheckBox(QCheckBox):
+    """QCheckBox with a crisp vector checkmark painted inside the checked indicator."""
 
-    def __init__(self, color: str = "#7c7c82", parent: QWidget | None = None) -> None:
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if not self.isChecked():
+            return
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        ind = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, opt, self)
+        if not ind.isValid():
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor("#141415"), 1.75)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        x = float(ind.x())
+        y = float(ind.y())
+        w = float(ind.width())
+        h = float(ind.height())
+        path = QPainterPath()
+        path.moveTo(x + w * 0.24, y + h * 0.52)
+        path.lineTo(x + w * 0.43, y + h * 0.72)
+        path.lineTo(x + w * 0.76, y + h * 0.30)
+        p.drawPath(path)
+        p.end()
+
+
+class StatusDot(QWidget):
+    """Crisp painted indicator dot (8px default for status, 6px for channel cues)."""
+
+    def __init__(
+        self,
+        color: str = "#8a8a91",
+        dot_size: int = 8,
+        box_size: int = 10,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._color = QColor(color)
-        self.setFixedSize(10, 10)
+        self._dot_size = float(dot_size)
+        self.setFixedSize(box_size, box_size)
 
     def set_color(self, color: str) -> None:
         self._color = QColor(color)
@@ -368,19 +585,90 @@ class StatusDot(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(self._color)
-        p.drawEllipse(QRectF(1.0, 1.0, 8.0, 8.0))
+        offset = (self.width() - self._dot_size) * 0.5
+        p.drawEllipse(QRectF(offset, offset, self._dot_size, self._dot_size))
+        p.end()
+
+
+class ColorSwatchButton(QPushButton):
+    """Hardware color preset chip with high-contrast double selection ring."""
+
+    def __init__(self, rgb: tuple[int, int, int], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._rgb = rgb
+        self._selected = False
+        self.setFixedHeight(28)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_selected(self, selected: bool) -> None:
+        if self._selected != selected:
+            self._selected = selected
+            self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r, g, b = self._rgb
+        fill = QColor(r, g, b)
+        w = float(self.width())
+        h = float(self.height())
+        hovered = self.underMouse() or self.hasFocus()
+
+        if self._selected or hovered:
+            # Outer bright ring
+            ring_color = QColor("#ededed") if self._selected else QColor("#a1a1a6")
+            p.setPen(QPen(ring_color, 1.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(1.0, 1.0, w - 2.0, h - 2.0), 6.0, 6.0)
+            # Dark separation gap so even Cool White (#FFFFFF) clearly reads as selected
+            p.setPen(QPen(QColor("#141415"), 1.5))
+            p.setBrush(fill)
+            p.drawRoundedRect(QRectF(3.0, 3.0, w - 6.0, h - 6.0), 4.0, 4.0)
+        else:
+            p.setBrush(fill)
+            luma = 0.299 * r + 0.587 * g + 0.114 * b
+            border_color = QColor(0, 0, 0, 56) if luma > 200 else QColor(255, 255, 255, 28)
+            p.setPen(QPen(border_color, 1.0))
+            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 6.0, 6.0)
+
+        p.end()
+
+
+class RgbTestButton(QPushButton):
+    """32x32 channel calibration button with a subtle bottom hardware color indicator."""
+
+    def __init__(self, label: str, accent_hex: str, parent: QWidget | None = None) -> None:
+        super().__init__(label, parent)
+        self._accent = QColor(accent_hex)
+        self.setFixedSize(32, 32)
+        self.setStyleSheet(
+            "QPushButton { padding: 0 0 3px 0; font-family: 'Cascadia Mono', 'Consolas', monospace; "
+            "font-size: 12px; font-weight: 600; }"
+        )
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._accent)
+        bar_w = 12.0
+        bar_x = (self.width() - bar_w) * 0.5
+        p.drawRoundedRect(QRectF(bar_x, self.height() - 5.5, bar_w, 2.0), 1.0, 1.0)
         p.end()
 
 
 class LedBarCanvas(QWidget):
-    """Physical LED light bar inside an anodized dark aluminum channel."""
+    """Physical LED light bar inside an anodized dark aluminum channel with subtle diode pitch."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._rgb = (255, 80, 0)
         self._brightness = 100
         self._power_on = True
-        self.setFixedHeight(20)
+        self.setFixedHeight(24)
 
     def set_state(self, rgb: tuple[int, int, int], brightness: int, power_on: bool) -> None:
         self._rgb = rgb
@@ -395,18 +683,30 @@ class LedBarCanvas(QWidget):
         w = float(self.width())
         h = float(self.height())
 
-        # Recessed channel housing
+        # Recessed anodized channel housing (8px outer radius)
         channel = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
-        p.setBrush(QColor("#101012"))
-        p.setPen(QPen(QColor("#2a2a2f"), 1.0))
-        p.drawRoundedRect(channel, 6.0, 6.0)
+        p.setBrush(QColor("#0d0d0f"))
+        p.setPen(QPen(QColor("#2a2a30"), 1.0))
+        p.drawRoundedRect(channel, 8.0, 8.0)
 
-        # Luminous LED diffuser bar inside the housing
+        # Luminous LED diffuser bar inside the housing (4px inset -> 4px nested radius)
         bar = QRectF(4.0, 4.0, max(4.0, w - 8.0), h - 8.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(bar, 4.0, 4.0)
+        p.setClipPath(clip)
+
+        cells = 24
+        cell_w = bar.width() / cells
+
         p.setPen(Qt.PenStyle.NoPen)
         if not self._power_on or self._brightness == 0:
-            p.setBrush(QColor("#232326"))
-            p.drawRoundedRect(bar, 4.0, 4.0)
+            p.setBrush(QColor("#1e1e22"))
+            p.drawRect(bar)
+            # Subtle unlit diode cell dividers
+            p.setPen(QPen(QColor(255, 255, 255, 8), 1.0))
+            for i in range(1, cells):
+                x = bar.left() + i * cell_w
+                p.drawLine(QPointF(x, bar.top() + 2.0), QPointF(x, bar.bottom() - 2.0))
         else:
             r, g, b = self._rgb
             scale = 0.22 + 0.78 * (self._brightness / 100.0)
@@ -417,9 +717,9 @@ class LedBarCanvas(QWidget):
             # Subtle diffuser vertical shading (pure brightness shift of same hue)
             base = QColor(cr, cg, cb)
             top = QColor(
-                min(255, cr + 28),
-                min(255, cg + 28),
-                min(255, cb + 28),
+                min(255, cr + 24),
+                min(255, cg + 24),
+                min(255, cb + 24),
             )
             bot = QColor(
                 max(0, int(cr * 0.78)),
@@ -431,7 +731,80 @@ class LedBarCanvas(QWidget):
             grad.setColorAt(0.45, base)
             grad.setColorAt(1.0, bot)
             p.setBrush(grad)
-            p.drawRoundedRect(bar, 4.0, 4.0)
+            p.drawRect(bar)
+
+            # Subtle frosted diode cell pitch (physical LED strip texture)
+            p.setPen(QPen(QColor(0, 0, 0, 28), 1.0))
+            for i in range(1, cells):
+                x = bar.left() + i * cell_w
+                p.drawLine(QPointF(x, bar.top()), QPointF(x, bar.bottom()))
+
+            # Subtle center emitter highlights inside each frosted cell
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 22))
+            dot_w = max(2.0, cell_w * 0.36)
+            dot_h = max(3.0, bar.height() * 0.34)
+            dot_y = bar.center().y() - dot_h * 0.5
+            for i in range(cells):
+                cx = bar.left() + (i + 0.5) * cell_w
+                p.drawRoundedRect(QRectF(cx - dot_w * 0.5, dot_y, dot_w, dot_h), dot_h * 0.5, dot_h * 0.5)
+
+            # Top specular glass edge
+            p.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
+            p.drawLine(QPointF(bar.left(), bar.top() + 0.5), QPointF(bar.right(), bar.top() + 0.5))
+
+        p.end()
+
+
+class BandMeter(QWidget):
+    """24-segment hardware VU level meter for audio frequency bands."""
+
+    def __init__(
+        self,
+        color_hex: str = "#ededed",
+        segments: int = 24,
+        value_label: QLabel | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._color = QColor(color_hex)
+        self._peak_color = QColor("#d99b26")
+        self._off_color = QColor("#232326")
+        self._segments = segments
+        self._value = 0
+        self._value_label = value_label
+        self.setFixedHeight(12)
+
+    def setValue(self, value: int) -> None:  # noqa: N802
+        v = max(0, min(100, int(value)))
+        if v != self._value:
+            self._value = v
+            if self._value_label is not None:
+                self._value_label.setText(f"{v}%")
+            self.update()
+        elif self._value_label is not None and not self._value_label.text():
+            self._value_label.setText(f"{v}%")
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+
+        w = float(self.width())
+        h = float(self.height())
+        gap = 2.0
+        seg_w = max(2.0, (w - gap * (self._segments - 1)) / self._segments)
+        lit_count = int(round((self._value / 100.0) * self._segments))
+        peak_start = int(self._segments * 0.85)
+        y = (h - 10.0) * 0.5
+
+        for i in range(self._segments):
+            x = i * (seg_w + gap)
+            if i < lit_count:
+                p.setBrush(self._peak_color if i >= peak_start else self._color)
+            else:
+                p.setBrush(self._off_color)
+            p.drawRoundedRect(QRectF(x, y, seg_w, 10.0), 2.0, 2.0)
 
         p.end()
 
@@ -470,18 +843,29 @@ class MainWindow(QMainWindow):
         self._manual_update_check = False
         saved_rgb = self.cfg.get("last_color", [255, 80, 0])
         self._current_rgb: tuple[int, int, int] = (int(saved_rgb[0]), int(saved_rgb[1]), int(saved_rgb[2]))
+        h0, s0, v0 = colorsys.rgb_to_hsv(
+            self._current_rgb[0] / 255.0,
+            self._current_rgb[1] / 255.0,
+            self._current_rgb[2] / 255.0,
+        )
+        self._hue: float = h0 if s0 > 1e-4 else 0.05
+        self._sat: float = s0
+        self._val: float = v0
+        self._kelvin: int = 4000
+        self._max_user_presets: int = 12
         self._ambilight_worker: AmbilightWorker | None = None
         self._audio_worker: AudioSyncWorker | None = None
         self._cached_loopback_devices: list[dict] = []
         self._nav_buttons: list[tuple[QPushButton, str, str]] = []
-        self._swatch_buttons: list[tuple[QPushButton, tuple[int, int, int], str]] = []
+        self._swatch_buttons: list[tuple[ColorSwatchButton, tuple[int, int, int], str]] = []
+        self._user_preset_chips: list[UserPresetChip] = []
         self._effect_buttons: list[tuple[QPushButton, int]] = []
         self._tr_text_bindings: list[tuple[object, str]] = []
         self._tr_tooltip_bindings: list[tuple[QWidget, str]] = []
 
         self.setWindowTitle("LotusLamp X")
-        self.setMinimumSize(680, 500)
-        self.resize(800, 620)
+        self.setMinimumSize(980, 680)
+        self.resize(1020, 710)
         self._icon = build_app_icon()
         self.setWindowIcon(self._icon)
         self.setStyleSheet(STUDIO_QSS)
@@ -559,7 +943,7 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QFrame:
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(220)
+        sidebar.setFixedWidth(240)
 
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -567,7 +951,7 @@ class MainWindow(QMainWindow):
 
         # Brand mark + wordmark
         brand_row = QHBoxLayout()
-        brand_row.setSpacing(10)
+        brand_row.setSpacing(12)
         glyph = QLabel()
         glyph.setPixmap(render_app_pixmap(28))
         glyph.setFixedSize(28, 28)
@@ -595,11 +979,11 @@ class MainWindow(QMainWindow):
             ("nav_settings", "settings"),
         ]
         for idx, (text_key, icon_name) in enumerate(nav_items):
-            btn = QPushButton(f"  {self._t(text_key)}")
+            btn = QPushButton(f" {self._t(text_key)}")
             btn.setObjectName("navBtn")
             btn.setCheckable(True)
             btn.setFixedHeight(36)
-            btn.setIcon(make_nav_icon(icon_name, "#8e8e94", 16))
+            btn.setIcon(make_nav_icon(icon_name, "#8a8a91", 16))
             btn.setIconSize(QSize(16, 16))
             btn.clicked.connect(lambda _=False, i=idx: self._select_nav(i))
             nav_wrap.addWidget(btn)
@@ -621,22 +1005,27 @@ class MainWindow(QMainWindow):
         dock_lbl.setObjectName("sidebarSection")
         dock.addWidget(dock_lbl)
 
-        self.device_combo = self._configure_combo(QComboBox(), min_chars=8)
+        self.device_combo = self._configure_combo(StudioComboBox(), min_chars=8)
         dock.addWidget(self.device_combo)
 
         status_row = QHBoxLayout()
         status_row.setSpacing(8)
-        self.status_dot = StatusDot("#7c7c82")
+        dot_wrap = QWidget()
+        dot_lay = QVBoxLayout(dot_wrap)
+        dot_lay.setContentsMargins(0, 4, 0, 0)
+        dot_lay.setSpacing(0)
+        self.status_dot = StatusDot("#8a8a91")
+        dot_lay.addWidget(self.status_dot)
         self.status_label = QLabel(self._t("status_disconnected"))
         self.status_label.setObjectName("mutedNote")
         self.status_label.setWordWrap(True)
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        status_row.addWidget(self.status_dot, 0, Qt.AlignmentFlag.AlignTop)
+        status_row.addWidget(dot_wrap, 0, Qt.AlignmentFlag.AlignTop)
         status_row.addWidget(self.status_label, 1)
         dock.addLayout(status_row)
 
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(6)
+        btn_row.setSpacing(8)
         self.scan_btn = self._bind_text(QPushButton(), "btn_scan")
         self.scan_btn.clicked.connect(self._on_scan_clicked)
         btn_row.addWidget(self.scan_btn)
@@ -662,7 +1051,7 @@ class MainWindow(QMainWindow):
         bar_card.setObjectName("card")
         bar_layout = QVBoxLayout(bar_card)
         bar_layout.setContentsMargins(16, 12, 16, 12)
-        bar_layout.setSpacing(10)
+        bar_layout.setSpacing(12)
 
         self.led_bar = LedBarCanvas()
         bar_layout.addWidget(self.led_bar)
@@ -674,11 +1063,12 @@ class MainWindow(QMainWindow):
         self.led_meta_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         meta_row.addWidget(self.led_meta_label, 1)
 
-        self.power_btn = QPushButton(self._t("power_on"))
-        self.power_btn.setIcon(make_nav_icon("power", "#ededed", 14))
-        self.power_btn.setIconSize(QSize(14, 14))
+        self.power_btn = QPushButton()
+        self.power_btn.setObjectName("powerBtn")
+        self.power_btn.setIconSize(QSize(16, 16))
         self.power_btn.setFixedHeight(32)
         self.power_btn.clicked.connect(self._toggle_power)
+        self._sync_power_button()
         meta_row.addWidget(self.power_btn)
 
         bar_layout.addLayout(meta_row)
@@ -697,8 +1087,8 @@ class MainWindow(QMainWindow):
         self.update_banner = QFrame()
         self.update_banner.setObjectName("card")
         ub_lay = QHBoxLayout(self.update_banner)
-        ub_lay.setContentsMargins(14, 10, 14, 10)
-        ub_lay.setSpacing(10)
+        ub_lay.setContentsMargins(16, 12, 16, 12)
+        ub_lay.setSpacing(12)
         self.update_banner_label = QLabel("")
         self.update_banner_label.setStyleSheet("color: #ededed; font-size: 12px;")
         self.update_banner_label.setWordWrap(True)
@@ -717,12 +1107,19 @@ class MainWindow(QMainWindow):
 
         return workspace
 
+    def _sync_power_button(self) -> None:
+        self.power_btn.setText(self._t("power_on" if self._power_on else "power_off"))
+        self.power_btn.setIcon(make_nav_icon("power", "#ededed" if self._power_on else "#8a8a91", 16))
+        self.power_btn.setProperty("powerOn", self._power_on)
+        self.power_btn.style().unpolish(self.power_btn)
+        self.power_btn.style().polish(self.power_btn)
+
     def _select_nav(self, index: int) -> None:
         self.pages.setCurrentIndex(index)
         for idx, (btn, icon_name, _text_key) in enumerate(self._nav_buttons):
             active = idx == index
             btn.setChecked(active)
-            btn.setIcon(make_nav_icon(icon_name, "#ededed" if active else "#8e8e94", 16))
+            btn.setIcon(make_nav_icon(icon_name, "#ededed" if active else "#8a8a91", 16))
         if index == 3 and hasattr(self, "audio_device_combo"):
             self._populate_audio_devices(refresh_devices=False)
 
@@ -751,7 +1148,7 @@ class MainWindow(QMainWindow):
 
         inner = QWidget()
         layout = QVBoxLayout(inner)
-        layout.setContentsMargins(0, 0, 6, 0)
+        layout.setContentsMargins(0, 0, 8, 0)
         layout.setSpacing(12)
 
         scroll.setWidget(inner)
@@ -780,17 +1177,31 @@ class MainWindow(QMainWindow):
         slot,
         suffix: str = "",
         label_width: int = 128,
+        dot_color: str | None = None,
     ) -> tuple[QSlider, QLabel]:
         row = QHBoxLayout()
         row.setSpacing(12)
-        lbl = self._bind_text(QLabel(), title_key)
-        lbl.setFixedWidth(label_width)
+        if dot_color is not None:
+            lbl_wrap = QWidget()
+            lbl_wrap.setFixedWidth(label_width)
+            lbl_lay = QHBoxLayout(lbl_wrap)
+            lbl_lay.setContentsMargins(0, 0, 0, 0)
+            lbl_lay.setSpacing(8)
+            dot = StatusDot(dot_color, dot_size=6, box_size=8)
+            lbl = self._bind_text(QLabel(), title_key)
+            lbl_lay.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+            lbl_lay.addWidget(lbl, 1)
+            row.addWidget(lbl_wrap)
+        else:
+            lbl = self._bind_text(QLabel(), title_key)
+            lbl.setFixedWidth(label_width)
+            row.addWidget(lbl)
         slider = QSlider(Qt.Orientation.Horizontal)
         slider.setRange(low, high)
         slider.setValue(initial)
         val_lbl = QLabel(f"{initial}{suffix}")
         val_lbl.setObjectName("monoValue")
-        val_lbl.setFixedWidth(52)
+        val_lbl.setFixedWidth(56)
         val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         def _on_val(v: int) -> None:
@@ -798,7 +1209,6 @@ class MainWindow(QMainWindow):
             slot()
 
         slider.valueChanged.connect(_on_val)
-        row.addWidget(lbl)
         row.addWidget(slider, 1)
         row.addWidget(val_lbl)
         parent_layout.addLayout(row)
@@ -807,7 +1217,66 @@ class MainWindow(QMainWindow):
     def _build_color_page(self) -> QWidget:
         page, layout = self._make_scroll_page("page_color")
 
-        # Card 1: Swatches
+        columns = QHBoxLayout()
+        columns.setContentsMargins(0, 0, 0, 0)
+        columns.setSpacing(16)
+
+        # ---- Left Column: Interactive 2D HSV Pad + Hue + Kelvin + Quick Swatches
+        left_col = QVBoxLayout()
+        left_col.setContentsMargins(0, 0, 0, 0)
+        left_col.setSpacing(12)
+
+        studio_card, studio_lay = self._make_card()
+        st_head = QHBoxLayout()
+        st_head.setSpacing(8)
+        st_title = self._bind_text(QLabel(), "color_studio")
+        st_title.setObjectName("cardTitle")
+        st_head.addWidget(st_title)
+        st_head.addStretch(1)
+        self.hsv_meta_label = QLabel("")
+        self.hsv_meta_label.setObjectName("monoMeta")
+        st_head.addWidget(self.hsv_meta_label)
+        studio_lay.addLayout(st_head)
+
+        self.color_pad = HSVColorPad()
+        self.color_pad.sv_changed.connect(self._on_pad_sv_changed)
+        studio_lay.addWidget(self.color_pad)
+
+        self.hue_strip = HueStrip()
+        self.hue_strip.hue_changed.connect(self._on_hue_changed)
+        studio_lay.addWidget(self.hue_strip)
+
+        k_sep = QFrame()
+        k_sep.setObjectName("hairline")
+        studio_lay.addWidget(k_sep)
+
+        k_head = QHBoxLayout()
+        k_head.setSpacing(8)
+        k_title = self._bind_text(QLabel(), "white_temp")
+        k_title.setObjectName("cardTitle")
+        k_head.addWidget(k_title)
+        k_head.addStretch(1)
+        self.kelvin_meta_label = QLabel(f"{self._kelvin}K")
+        self.kelvin_meta_label.setObjectName("monoMeta")
+        k_head.addWidget(self.kelvin_meta_label)
+        k_btns = QHBoxLayout()
+        k_btns.setSpacing(4)
+        for k_val, k_key in ((2700, "kelvin_2700"), (4000, "kelvin_4000"), (6500, "kelvin_6500")):
+            k_btn = self._bind_text(QPushButton(), k_key)
+            k_btn.setObjectName("miniBtn")
+            k_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            k_btn.clicked.connect(lambda _=False, kv=k_val: self._apply_kelvin_preset(kv))
+            k_btns.addWidget(k_btn)
+        k_head.addLayout(k_btns)
+        studio_lay.addLayout(k_head)
+
+        self.kelvin_bar = KelvinBar()
+        self.kelvin_bar.set_kelvin(self._kelvin)
+        self.kelvin_bar.kelvin_changed.connect(self._on_kelvin_changed)
+        studio_lay.addWidget(self.kelvin_bar)
+        left_col.addWidget(studio_card)
+
+        # Quick Swatches Card
         sw_card, sw_lay = self._make_card()
         sw_head = QHBoxLayout()
         sw_head.setSpacing(8)
@@ -817,7 +1286,8 @@ class MainWindow(QMainWindow):
         sw_head.addStretch(1)
 
         pick_btn = self._bind_text(QPushButton(), "btn_palette")
-        pick_btn.setFixedHeight(28)
+        pick_btn.setObjectName("miniBtn")
+        pick_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         pick_btn.clicked.connect(self._open_color_dialog)
         sw_head.addWidget(pick_btn)
         sw_lay.addLayout(sw_head)
@@ -827,24 +1297,55 @@ class MainWindow(QMainWindow):
         sw_grid.setHorizontalSpacing(8)
         sw_grid.setVerticalSpacing(8)
         for idx, (name_key, rgb) in enumerate(PRESET_COLORS):
-            btn = QPushButton()
+            btn = ColorSwatchButton(rgb)
             self._bind_tooltip(btn, name_key)
-            btn.setFixedHeight(32)
-            btn.setMinimumWidth(0)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, c=rgb: self._apply_manual_color(*c))
             sw_grid.addWidget(btn, idx // 5, idx % 5)
             self._swatch_buttons.append((btn, rgb, name_key))
         sw_lay.addLayout(sw_grid)
-        layout.addWidget(sw_card)
+        left_col.addWidget(sw_card)
+        left_col.addStretch(1)
 
-        # Card 2: RGB channels & Brightness
+        # ---- Right Column: HEX + RGB Channels + Brightness + Saved User Presets
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(12)
+
         ch_card, ch_lay = self._make_card("channels_brightness")
+
+        # HEX precision input row
+        hex_row = QHBoxLayout()
+        hex_row.setSpacing(8)
         r, g, b = self._current_rgb
-        self.slider_r, self.label_r = self._make_slider_row(ch_lay, "red", 0, 255, r, self._on_rgb_slider, label_width=112)
-        self.slider_g, self.label_g = self._make_slider_row(ch_lay, "green", 0, 255, g, self._on_rgb_slider, label_width=112)
-        self.slider_b, self.label_b = self._make_slider_row(ch_lay, "blue", 0, 255, b, self._on_rgb_slider, label_width=112)
+        self.hex_preview = HexSwatchPreview(self._current_rgb)
+        self.hex_input = QLineEdit(f"#{r:02X}{g:02X}{b:02X}")
+        self.hex_input.setMaxLength(7)
+        self.hex_input.editingFinished.connect(self._on_hex_committed)
+        self.copy_hex_btn = QPushButton()
+        self.copy_hex_btn.setObjectName("iconBtn")
+        self.copy_hex_btn.setIcon(make_nav_icon("copy", "#a1a1a6", 16))
+        self.copy_hex_btn.setIconSize(QSize(16, 16))
+        self.copy_hex_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._bind_tooltip(self.copy_hex_btn, "copy_hex_tip")
+        self.copy_hex_btn.clicked.connect(self._copy_hex)
+        hex_row.addWidget(self.hex_preview)
+        hex_row.addWidget(self.hex_input, 1)
+        hex_row.addWidget(self.copy_hex_btn)
+        ch_lay.addLayout(hex_row)
+
+        hex_sep = QFrame()
+        hex_sep.setObjectName("hairline")
+        ch_lay.addWidget(hex_sep)
+
+        self.slider_r, self.label_r = self._make_slider_row(
+            ch_lay, "red", 0, 255, r, self._on_rgb_slider, label_width=92, dot_color="#e5484d"
+        )
+        self.slider_g, self.label_g = self._make_slider_row(
+            ch_lay, "green", 0, 255, g, self._on_rgb_slider, label_width=92, dot_color="#4cc38a"
+        )
+        self.slider_b, self.label_b = self._make_slider_row(
+            ch_lay, "blue", 0, 255, b, self._on_rgb_slider, label_width=92, dot_color="#4c8bf5"
+        )
 
         sep = QFrame()
         sep.setObjectName("hairline")
@@ -858,24 +1359,223 @@ class MainWindow(QMainWindow):
             int(self.cfg.get("brightness", 100)),
             self._on_brightness_changed,
             suffix="%",
-            label_width=112,
+            label_width=92,
         )
-        layout.addWidget(ch_card)
+        right_col.addWidget(ch_card)
+
+        # Saved User Presets Card
+        up_card, up_lay = self._make_card()
+        up_head = QHBoxLayout()
+        up_head.setSpacing(8)
+        up_title = self._bind_text(QLabel(), "user_presets")
+        up_title.setObjectName("cardTitle")
+        up_head.addWidget(up_title)
+        self.preset_count_label = QLabel(f"0/{self._max_user_presets}")
+        self.preset_count_label.setObjectName("monoMeta")
+        up_head.addWidget(self.preset_count_label)
+        up_head.addStretch(1)
+
+        self.save_preset_btn = self._bind_text(QPushButton(), "btn_save_preset")
+        self.save_preset_btn.setObjectName("miniBtn")
+        self.save_preset_btn.setIcon(make_nav_icon("plus", "#a1a1a6", 14))
+        self.save_preset_btn.setIconSize(QSize(14, 14))
+        self.save_preset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_preset_btn.clicked.connect(self._save_current_preset)
+        up_head.addWidget(self.save_preset_btn)
+        up_lay.addLayout(up_head)
+
+        self.preset_empty_label = self._bind_text(QLabel(), "preset_empty_hint")
+        self.preset_empty_label.setObjectName("mutedNote")
+        self.preset_empty_label.setWordWrap(True)
+        up_lay.addWidget(self.preset_empty_label)
+
+        self.user_presets_grid = QGridLayout()
+        self.user_presets_grid.setContentsMargins(0, 0, 0, 0)
+        self.user_presets_grid.setHorizontalSpacing(8)
+        self.user_presets_grid.setVerticalSpacing(8)
+        up_lay.addLayout(self.user_presets_grid)
+        right_col.addWidget(up_card)
+        right_col.addStretch(1)
+
+        columns.addLayout(left_col, 11)
+        columns.addLayout(right_col, 9)
+        layout.addLayout(columns)
         layout.addStretch(1)
 
-        self._style_swatches(self._current_rgb)
+        self._rebuild_user_presets()
+        self._sync_color_controls(update_hsv_from_rgb=True)
         return page
 
     def _style_swatches(self, active_rgb: tuple[int, int, int]) -> None:
         for btn, rgb, _name_key in self._swatch_buttons:
-            r, g, b = rgb
-            selected = rgb == active_rgb
-            border = "2px solid #ededed" if selected else "1px solid rgba(255,255,255,0.14)"
-            btn.setStyleSheet(
-                f"QPushButton {{ background-color: rgb({r},{g},{b}); border: {border}; "
-                "border-radius: 8px; padding: 0; min-height: 32px; }"
-                f"QPushButton:hover {{ border: 2px solid #ededed; }}"
-            )
+            btn.set_selected(rgb == active_rgb)
+
+    def _style_user_presets(self, active_rgb: tuple[int, int, int]) -> None:
+        for chip in self._user_preset_chips:
+            chip.set_selected(chip.rgb == active_rgb)
+
+    def _get_user_presets(self) -> list[tuple[int, int, int]]:
+        raw = self.cfg.get("user_presets", [])
+        result: list[tuple[int, int, int]] = []
+        if not isinstance(raw, list):
+            return result
+        for item in raw:
+            rgb = item.get("rgb") if isinstance(item, dict) else item
+            if isinstance(rgb, (list, tuple)) and len(rgb) == 3:
+                try:
+                    t = (
+                        max(0, min(255, int(rgb[0]))),
+                        max(0, min(255, int(rgb[1]))),
+                        max(0, min(255, int(rgb[2]))),
+                    )
+                    if t not in result:
+                        result.append(t)
+                except (TypeError, ValueError):
+                    continue
+        return result[: self._max_user_presets]
+
+    def _rebuild_user_presets(self) -> None:
+        while self.user_presets_grid.count():
+            item = self.user_presets_grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._user_preset_chips.clear()
+
+        presets = self._get_user_presets()
+        self.preset_count_label.setText(f"{len(presets)}/{self._max_user_presets}")
+        self.preset_empty_label.setVisible(len(presets) == 0)
+        self.save_preset_btn.setEnabled(len(presets) < self._max_user_presets)
+
+        rm_tip = self._t("remove_preset_tip")
+        for idx, rgb in enumerate(presets):
+            chip = UserPresetChip(rgb, remove_tooltip=rm_tip)
+            chip.set_selected(rgb == self._current_rgb)
+            chip.selected.connect(self._apply_manual_color)
+            chip.removed.connect(self._remove_user_preset)
+            self.user_presets_grid.addWidget(chip, idx // 2, idx % 2)
+            self._user_preset_chips.append(chip)
+
+    def _save_current_preset(self) -> None:
+        presets = self._get_user_presets()
+        if self._current_rgb in presets or len(presets) >= self._max_user_presets:
+            return
+        presets.append(self._current_rgb)
+        self.cfg["user_presets"] = [{"rgb": list(c)} for c in presets]
+        save_config(self.cfg)
+        self._rebuild_user_presets()
+
+    def _remove_user_preset(self, r: int, g: int, b: int) -> None:
+        target = (r, g, b)
+        presets = [c for c in self._get_user_presets() if c != target]
+        self.cfg["user_presets"] = [{"rgb": list(c)} for c in presets]
+        save_config(self.cfg)
+        self._rebuild_user_presets()
+
+    def _sync_color_controls(self, update_hsv_from_rgb: bool = True) -> None:
+        r, g, b = self._current_rgb
+        if update_hsv_from_rgb:
+            h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+            if s > 1e-4 and v > 1e-4:
+                self._hue = h
+            self._sat = s
+            self._val = v
+
+        self._updating_sliders = True
+        if hasattr(self, "color_pad"):
+            self.color_pad.set_hsv(self._hue, self._sat, self._val)
+            self.hue_strip.set_hue(self._hue)
+            h_deg = int(round(self._hue * 360.0)) % 360
+            s_pct = int(round(self._sat * 100.0))
+            v_pct = int(round(self._val * 100.0))
+            self.hsv_meta_label.setText(f"H {h_deg}° · S {s_pct}% · V {v_pct}%")
+        if hasattr(self, "slider_r"):
+            self.slider_r.setValue(r)
+            self.slider_g.setValue(g)
+            self.slider_b.setValue(b)
+        if hasattr(self, "hex_preview"):
+            self.hex_preview.set_rgb(self._current_rgb)
+            if not self.hex_input.hasFocus():
+                self.hex_input.setText(f"#{r:02X}{g:02X}{b:02X}")
+        self._updating_sliders = False
+
+        self._style_swatches(self._current_rgb)
+        self._style_user_presets(self._current_rgb)
+
+    def _apply_hsv_color(self, h: float, s: float, v: float) -> None:
+        self._stop_ambilight()
+        self._stop_audio()
+        self._clear_effect_selection()
+        self._power_on = True
+        self._sync_power_button()
+        self._active_mode_key = "color"
+        self._hue = max(0.0, min(1.0, h))
+        self._sat = max(0.0, min(1.0, s))
+        self._val = max(0.0, min(1.0, v))
+        rf, gf, bf = colorsys.hsv_to_rgb(self._hue % 1.0, self._sat, self._val)
+        r = int(round(rf * 255.0))
+        g = int(round(gf * 255.0))
+        b = int(round(bf * 255.0))
+        self._current_rgb = (r, g, b)
+        self._sync_color_controls(update_hsv_from_rgb=False)
+        self._refresh_led_bar()
+        self.ble.set_color(r, g, b)
+        self.cfg["last_color"] = [r, g, b]
+        save_config(self.cfg)
+
+    def _on_pad_sv_changed(self, s: float, v: float) -> None:
+        if self._updating_sliders:
+            return
+        self._apply_hsv_color(self._hue, s, v)
+
+    def _on_hue_changed(self, h: float) -> None:
+        if self._updating_sliders:
+            return
+        self._apply_hsv_color(h, self._sat, self._val)
+
+    def _on_kelvin_changed(self, kelvin: int, r: int, g: int, b: int) -> None:
+        if self._updating_sliders:
+            return
+        self._kelvin = kelvin
+        self.kelvin_meta_label.setText(f"{kelvin}K")
+        self._apply_manual_color(r, g, b)
+
+    def _apply_kelvin_preset(self, kelvin: int) -> None:
+        self._kelvin = kelvin
+        self.kelvin_bar.set_kelvin(kelvin)
+        self.kelvin_meta_label.setText(f"{kelvin}K")
+        self._apply_manual_color(*kelvin_to_rgb(kelvin))
+
+    def _on_hex_committed(self) -> None:
+        raw = self.hex_input.text().strip().lstrip("#")
+        if len(raw) == 6:
+            try:
+                r = int(raw[0:2], 16)
+                g = int(raw[2:4], 16)
+                b = int(raw[4:6], 16)
+                self.hex_input.clearFocus()
+                self._apply_manual_color(r, g, b)
+                return
+            except ValueError:
+                pass
+        r, g, b = self._current_rgb
+        self.hex_input.setText(f"#{r:02X}{g:02X}{b:02X}")
+
+    def _copy_hex(self) -> None:
+        r, g, b = self._current_rgb
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(f"#{r:02X}{g:02X}{b:02X}")
+        self.copy_hex_btn.setIcon(make_nav_icon("check", "#4cc38a", 16))
+        self.copy_hex_btn.setToolTip(self._t("copied_hex_tip"))
+        QTimer.singleShot(1200, self._reset_copy_hex_btn)
+
+    def _reset_copy_hex_btn(self) -> None:
+        if hasattr(self, "copy_hex_btn"):
+            self.copy_hex_btn.setIcon(make_nav_icon("copy", "#a1a1a6", 16))
+            self.copy_hex_btn.setToolTip(self._t("copy_hex_tip"))
 
     def _build_effects_page(self) -> QWidget:
         page = QWidget()
@@ -889,7 +1589,7 @@ class MainWindow(QMainWindow):
 
         spd_card, spd_lay = self._make_card("anim_speed")
         self.slider_speed, self.label_speed = self._make_slider_row(
-            spd_lay, "speed", 0, 100, 60, self._on_speed_changed, suffix="%", label_width=112
+            spd_lay, "speed", 0, 100, 60, self._on_speed_changed, suffix="%", label_width=128
         )
         layout.addWidget(spd_card)
 
@@ -900,7 +1600,7 @@ class MainWindow(QMainWindow):
         self._effects_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._effects_inner = QWidget()
         self._effects_grid = QGridLayout(self._effects_inner)
-        self._effects_grid.setContentsMargins(0, 0, 4, 0)
+        self._effects_grid.setContentsMargins(0, 0, 8, 0)
         self._effects_grid.setSpacing(8)
         self._rebuild_effects_grid(self.ble.active_protocol)
 
@@ -914,6 +1614,8 @@ class MainWindow(QMainWindow):
             item = self._effects_grid.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
         self._effect_buttons.clear()
         effects = get_localized_effects(proto, self._lang)
@@ -925,8 +1627,9 @@ class MainWindow(QMainWindow):
             btn.setMinimumWidth(0)
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.clicked.connect(lambda _=False, m=mode_id, b=btn: self._apply_effect(m, b))
-            self._effects_grid.addWidget(btn, idx // 2, idx % 2)
+            self._effects_grid.addWidget(btn, idx // 3, idx % 3)
             self._effect_buttons.append((btn, mode_id))
+        self._effects_inner.adjustSize()
 
     def _on_protocol_changed(self, proto: str) -> None:
         self._rebuild_effects_grid(proto)
@@ -941,11 +1644,12 @@ class MainWindow(QMainWindow):
         mon_row.setSpacing(8)
         mon_lbl = self._bind_text(QLabel(), "monitor")
         mon_lbl.setFixedWidth(128)
-        self.monitor_combo = self._configure_combo(QComboBox())
+        self.monitor_combo = self._configure_combo(StudioComboBox())
         refresh_mon_btn = QPushButton()
         refresh_mon_btn.setObjectName("iconBtn")
         self._bind_tooltip(refresh_mon_btn, "refresh_monitors_tip")
-        refresh_mon_btn.setIcon(make_nav_icon("refresh", "#a1a1a6", 15))
+        refresh_mon_btn.setIcon(make_nav_icon("refresh", "#a1a1a6", 16))
+        refresh_mon_btn.setIconSize(QSize(16, 16))
         refresh_mon_btn.clicked.connect(lambda _=False: self._populate_monitors(preserve_selection=True))
         mon_row.addWidget(mon_lbl)
         mon_row.addWidget(self.monitor_combo, 1)
@@ -964,7 +1668,7 @@ class MainWindow(QMainWindow):
         zone_row.setSpacing(8)
         zone_lbl = self._bind_text(QLabel(), "capture_zone")
         zone_lbl.setFixedWidth(128)
-        self.zone_combo = self._configure_combo(QComboBox())
+        self.zone_combo = self._configure_combo(StudioComboBox())
         self._populate_zone_combo(initial_key=str(amb_cfg.get("zone", "edges")))
         self.zone_combo.currentIndexChanged.connect(self._on_ambilight_params_changed)
         zone_row.addWidget(zone_lbl)
@@ -1040,7 +1744,8 @@ class MainWindow(QMainWindow):
         refresh_aud_btn = QPushButton()
         refresh_aud_btn.setObjectName("iconBtn")
         self._bind_tooltip(refresh_aud_btn, "refresh_audio_tip")
-        refresh_aud_btn.setIcon(make_nav_icon("refresh", "#a1a1a6", 15))
+        refresh_aud_btn.setIcon(make_nav_icon("refresh", "#a1a1a6", 16))
+        refresh_aud_btn.setIconSize(QSize(16, 16))
         refresh_aud_btn.clicked.connect(lambda _=False: self._populate_audio_devices(refresh_devices=True))
         src_row.addWidget(src_lbl)
         src_row.addWidget(self.audio_device_combo, 1)
@@ -1054,7 +1759,7 @@ class MainWindow(QMainWindow):
         mode_row.setSpacing(8)
         mode_lbl = self._bind_text(QLabel(), "mode")
         mode_lbl.setFixedWidth(128)
-        self.audio_mode_combo = self._configure_combo(QComboBox())
+        self.audio_mode_combo = self._configure_combo(StudioComboBox())
         self._populate_audio_mode_combo(initial_key=str(aud_cfg.get("mode", "kick_flash")))
         self.audio_mode_combo.currentIndexChanged.connect(self._on_audio_params_changed)
         mode_row.addWidget(mode_lbl)
@@ -1088,7 +1793,7 @@ class MainWindow(QMainWindow):
             self._on_audio_params_changed,
             suffix="%",
         )
-        self.chk_aud_fixed_br = self._bind_text(QCheckBox(), "fixed_brightness")
+        self.chk_aud_fixed_br = self._bind_text(StudioCheckBox(), "fixed_brightness")
         self.chk_aud_fixed_br.setChecked(bool(aud_cfg.get("fixed_brightness", False)))
         self.chk_aud_fixed_br.stateChanged.connect(self._on_audio_params_changed)
         ctrl_lay.addWidget(self.chk_aud_fixed_br)
@@ -1100,9 +1805,10 @@ class MainWindow(QMainWindow):
         ctrl_lay.addWidget(self.audio_btn)
         layout.addWidget(ctrl_card)
 
-        # Studio 3-band analyzer card
+        # Studio 3-band hardware VU analyzer card
         an_card, an_lay = self._make_card()
         head = QHBoxLayout()
+        head.setSpacing(8)
         an_title = self._bind_text(QLabel(), "analyzer")
         an_title.setObjectName("cardTitle")
         head.addWidget(an_title)
@@ -1110,36 +1816,33 @@ class MainWindow(QMainWindow):
         self.beat_dot = StatusDot("#2e2e33")
         self.beat_label = self._bind_text(QLabel(), "beat")
         self.beat_label.setObjectName("monoMeta")
-        head.addWidget(self.beat_dot)
-        head.addWidget(self.beat_label)
+        head.addWidget(self.beat_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(self.beat_label, 0, Qt.AlignmentFlag.AlignVCenter)
         an_lay.addLayout(head)
 
         self.bar_bass = self._make_band_bar(an_lay, "bass", "#ededed")
-        self.bar_mid = self._make_band_bar(an_lay, "mid", "#a1a1a6")
-        self.bar_treble = self._make_band_bar(an_lay, "treble", "#7c7c82")
+        self.bar_mid = self._make_band_bar(an_lay, "mid", "#c8c8ce")
+        self.bar_treble = self._make_band_bar(an_lay, "treble", "#9a9aa2")
         layout.addWidget(an_card)
         layout.addStretch(1)
         return page
 
-    def _make_band_bar(self, parent_layout: QVBoxLayout, title_key: str, color_hex: str) -> QProgressBar:
+    def _make_band_bar(self, parent_layout: QVBoxLayout, title_key: str, color_hex: str) -> BandMeter:
         row = QHBoxLayout()
         row.setSpacing(12)
         lbl = self._bind_text(QLabel(), title_key)
-        lbl.setFixedWidth(72)
-        lbl.setStyleSheet("color: #a1a1a6; font-size: 12px;")
-        bar = QProgressBar()
-        bar.setRange(0, 100)
-        bar.setValue(0)
-        bar.setTextVisible(False)
-        bar.setFixedHeight(8)
-        bar.setStyleSheet(
-            "QProgressBar { border: none; border-radius: 4px; background-color: #232325; }"
-            f"QProgressBar::chunk {{ background-color: {color_hex}; border-radius: 4px; }}"
-        )
+        lbl.setFixedWidth(128)
+        lbl.setObjectName("secondaryText")
+        val_lbl = QLabel("0%")
+        val_lbl.setObjectName("monoValue")
+        val_lbl.setFixedWidth(44)
+        val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        meter = BandMeter(color_hex=color_hex, segments=24, value_label=val_lbl)
         row.addWidget(lbl)
-        row.addWidget(bar, 1)
+        row.addWidget(meter, 1, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(val_lbl)
         parent_layout.addLayout(row)
-        return bar
+        return meter
 
     def _build_settings_page(self) -> QWidget:
         page, layout = self._make_scroll_page("page_settings")
@@ -1150,7 +1853,7 @@ class MainWindow(QMainWindow):
         lang_row.setSpacing(8)
         lang_lbl = self._bind_text(QLabel(), "language")
         lang_lbl.setFixedWidth(128)
-        self.lang_combo = self._configure_combo(QComboBox())
+        self.lang_combo = self._configure_combo(StudioComboBox())
         for code, label in LANGUAGES.items():
             self.lang_combo.addItem(label, code)
         lang_idx = self.lang_combo.findData(self._lang)
@@ -1165,7 +1868,7 @@ class MainWindow(QMainWindow):
         proto_row.setSpacing(8)
         proto_lbl = self._bind_text(QLabel(), "strip_protocol")
         proto_lbl.setFixedWidth(128)
-        self.protocol_combo = self._configure_combo(QComboBox())
+        self.protocol_combo = self._configure_combo(StudioComboBox())
         self._populate_protocol_combo(initial_key=str(self.cfg.get("protocol", "auto")))
         self.protocol_combo.currentIndexChanged.connect(self._on_protocol_combo_changed)
         proto_row.addWidget(proto_lbl)
@@ -1176,22 +1879,18 @@ class MainWindow(QMainWindow):
         ord_row.setSpacing(8)
         ord_lbl = self._bind_text(QLabel(), "color_order")
         ord_lbl.setFixedWidth(128)
-        self.color_order_combo = self._configure_combo(QComboBox())
+        self.color_order_combo = self._configure_combo(StudioComboBox())
         self._populate_color_order_combo(initial_key=str(self.cfg.get("color_order", "RGB")).upper())
         self.color_order_combo.currentIndexChanged.connect(self._on_color_order_changed)
         ord_row.addWidget(ord_lbl)
         ord_row.addWidget(self.color_order_combo, 1)
-        for ch_label, ch_rgb, tip_key in (
-            ("R", (255, 0, 0), "test_red_tip"),
-            ("G", (0, 255, 0), "test_green_tip"),
-            ("B", (0, 0, 255), "test_blue_tip"),
+        for ch_label, ch_rgb, ch_hex, tip_key in (
+            ("R", (255, 0, 0), "#e5484d", "test_red_tip"),
+            ("G", (0, 255, 0), "#4cc38a", "test_green_tip"),
+            ("B", (0, 0, 255), "#4c8bf5", "test_blue_tip"),
         ):
-            tbtn = QPushButton(ch_label)
+            tbtn = RgbTestButton(ch_label, ch_hex)
             self._bind_tooltip(tbtn, tip_key)
-            tbtn.setFixedSize(30, 32)
-            tbtn.setStyleSheet(
-                "QPushButton { padding: 0; font-family: 'Consolas', monospace; font-size: 12px; font-weight: 600; }"
-            )
             tbtn.clicked.connect(lambda _=False, c=ch_rgb: self._apply_manual_color(*c))
             ord_row.addWidget(tbtn)
         sys_lay.addLayout(ord_row)
@@ -1200,29 +1899,29 @@ class MainWindow(QMainWindow):
         pv_row.setSpacing(8)
         pv_lbl = self._bind_text(QLabel(), "power_cmd")
         pv_lbl.setFixedWidth(128)
-        self.power_variant_combo = self._configure_combo(QComboBox())
+        self.power_variant_combo = self._configure_combo(StudioComboBox())
         self._populate_power_variant_combo(initial_key=str(self.cfg.get("power_variant", "standard")))
         self.power_variant_combo.currentIndexChanged.connect(self._save_settings)
         pv_row.addWidget(pv_lbl)
         pv_row.addWidget(self.power_variant_combo, 1)
         sys_lay.addLayout(pv_row)
 
-        self.chk_auto_connect = self._bind_text(QCheckBox(), "chk_auto_connect")
+        self.chk_auto_connect = self._bind_text(StudioCheckBox(), "chk_auto_connect")
         self.chk_auto_connect.setChecked(bool(self.cfg.get("auto_connect", True)))
         self.chk_auto_connect.stateChanged.connect(self._save_settings)
         sys_lay.addWidget(self.chk_auto_connect)
 
-        self.chk_tray = self._bind_text(QCheckBox(), "chk_tray")
+        self.chk_tray = self._bind_text(StudioCheckBox(), "chk_tray")
         self.chk_tray.setChecked(bool(self.cfg.get("minimize_to_tray", True)))
         self.chk_tray.stateChanged.connect(self._save_settings)
         sys_lay.addWidget(self.chk_tray)
 
-        self.chk_autostart = self._bind_text(QCheckBox(), "chk_autostart")
+        self.chk_autostart = self._bind_text(StudioCheckBox(), "chk_autostart")
         self.chk_autostart.setChecked(get_autostart())
         self.chk_autostart.stateChanged.connect(self._on_autostart_toggled)
         sys_lay.addWidget(self.chk_autostart)
 
-        self.chk_updates = self._bind_text(QCheckBox(), "chk_updates")
+        self.chk_updates = self._bind_text(StudioCheckBox(), "chk_updates")
         self.chk_updates.setChecked(bool(self.cfg.get("check_updates", True)))
         self.chk_updates.stateChanged.connect(self._save_settings)
         sys_lay.addWidget(self.chk_updates)
@@ -1230,7 +1929,7 @@ class MainWindow(QMainWindow):
 
         upd_card, upd_lay = self._make_card("updates_card")
         upd_row = QHBoxLayout()
-        upd_row.setSpacing(10)
+        upd_row.setSpacing(12)
         self.update_status_label = QLabel(self._t("current_version", version=__version__))
         self.update_status_label.setObjectName("monoMeta")
         self.update_status_label.setWordWrap(True)
@@ -1249,9 +1948,9 @@ class MainWindow(QMainWindow):
         ]
         for keys, desc_key in shortcuts:
             row = QHBoxLayout()
-            row.setSpacing(6)
+            row.setSpacing(8)
             caps_wrap = QWidget()
-            caps_wrap.setFixedWidth(132)
+            caps_wrap.setFixedWidth(128)
             caps_lay = QHBoxLayout(caps_wrap)
             caps_lay.setContentsMargins(0, 0, 0, 0)
             caps_lay.setSpacing(4)
@@ -1262,7 +1961,7 @@ class MainWindow(QMainWindow):
             caps_lay.addStretch(1)
             row.addWidget(caps_wrap)
             desc_lbl = self._bind_text(QLabel(), desc_key)
-            desc_lbl.setStyleSheet("color: #a1a1a6;")
+            desc_lbl.setObjectName("secondaryText")
             desc_lbl.setWordWrap(True)
             row.addWidget(desc_lbl, 1)
             hk_lay.addLayout(row)
@@ -1287,13 +1986,13 @@ class MainWindow(QMainWindow):
     def _retranslate_ui(self) -> None:
         self.brand_sub.setText(self._t("brand_sub", version=__version__))
         for btn, _icon_name, text_key in self._nav_buttons:
-            btn.setText(f"  {self._t(text_key)}")
+            btn.setText(f" {self._t(text_key)}")
         for widget, key in self._tr_text_bindings:
             widget.setText(self._t(key))
         for widget, key in self._tr_tooltip_bindings:
             widget.setToolTip(self._t(key))
 
-        self.power_btn.setText(self._t("power_on" if self._power_on else "power_off"))
+        self._sync_power_button()
         self.ambilight_btn.setText(self._t("stop_ambilight" if self._ambilight_worker is not None else "start_ambilight"))
         self.audio_btn.setText(self._t("stop_audio" if self._audio_worker is not None else "start_audio"))
 
@@ -1305,6 +2004,9 @@ class MainWindow(QMainWindow):
         self._populate_color_order_combo()
         self._populate_power_variant_combo()
         self._rebuild_effects_grid(self.ble.active_protocol)
+        rm_tip = self._t("remove_preset_tip")
+        for chip in self._user_preset_chips:
+            chip.set_remove_tooltip(rm_tip)
         self._refresh_ble_status_texts()
         self._refresh_update_texts()
         self._refresh_led_bar()
@@ -1323,7 +2025,7 @@ class MainWindow(QMainWindow):
         self.led_bar.set_state(self._current_rgb, br, self._power_on)
         r, g, b = self._current_rgb
         mode_txt = self._current_mode_display()
-        self.led_meta_label.setText(f"#{r:02X}{g:02X}{b:02X}  ·  {br}%  ·  {mode_txt}")
+        self.led_meta_label.setText(f"#{r:02X}{g:02X}{b:02X}  ·  RGB({r}, {g}, {b})  ·  {br}%  ·  {mode_txt}")
 
     def _populate_monitors(self, preserve_selection: bool = True) -> None:
         prev = self.monitor_combo.currentData() if (preserve_selection and self.monitor_combo.count() > 0) else None
@@ -1565,7 +2267,7 @@ class MainWindow(QMainWindow):
             self.connect_btn.setObjectName("primaryBtn")
         else:
             is_err = "ошибка" in lower or "не удалось" in lower or "несовместим" in lower
-            self.status_dot.set_color("#e5484d" if is_err else "#7c7c82")
+            self.status_dot.set_color("#e5484d" if is_err else "#8a8a91")
             self.connect_btn.setEnabled(True)
             self.connect_btn.setObjectName("primaryBtn")
         self._refresh_ble_status_texts()
@@ -1586,14 +2288,10 @@ class MainWindow(QMainWindow):
         self._power_on = not self._power_on
         variant = self.power_variant_combo.currentData() or "standard"
         self.ble.set_power(self._power_on, variant=variant)
-        if self._power_on:
-            self.power_btn.setText(self._t("power_on"))
-            self.power_btn.setIcon(make_nav_icon("power", "#ededed", 14))
-        else:
+        if not self._power_on:
             self._stop_ambilight()
             self._stop_audio()
-            self.power_btn.setText(self._t("power_off"))
-            self.power_btn.setIcon(make_nav_icon("power", "#7c7c82", 14))
+        self._sync_power_button()
         self._refresh_led_bar()
 
     def _clear_effect_selection(self) -> None:
@@ -1606,16 +2304,10 @@ class MainWindow(QMainWindow):
         self._stop_audio()
         self._clear_effect_selection()
         self._power_on = True
-        self.power_btn.setText(self._t("power_on"))
-        self.power_btn.setIcon(make_nav_icon("power", "#ededed", 14))
+        self._sync_power_button()
         self._active_mode_key = "color"
         self._current_rgb = (r, g, b)
-        self._updating_sliders = True
-        self.slider_r.setValue(r)
-        self.slider_g.setValue(g)
-        self.slider_b.setValue(b)
-        self._updating_sliders = False
-        self._style_swatches(self._current_rgb)
+        self._sync_color_controls(update_hsv_from_rgb=True)
         self._refresh_led_bar()
         self.ble.set_color(r, g, b, force=True)
         self.cfg["last_color"] = [r, g, b]
@@ -1632,7 +2324,7 @@ class MainWindow(QMainWindow):
         g = self.slider_g.value()
         b = self.slider_b.value()
         self._current_rgb = (r, g, b)
-        self._style_swatches(self._current_rgb)
+        self._sync_color_controls(update_hsv_from_rgb=True)
         self._refresh_led_bar()
         self.ble.set_color(r, g, b)
         self.cfg["last_color"] = [r, g, b]
@@ -1675,8 +2367,7 @@ class MainWindow(QMainWindow):
         self._stop_audio()
         self._clear_effect_selection()
         self._power_on = True
-        self.power_btn.setText(self._t("power_on"))
-        self.power_btn.setIcon(make_nav_icon("power", "#ededed", 14))
+        self._sync_power_button()
         self._active_mode_key = "ambilight"
 
         mon_idx = self.monitor_combo.currentData() or 1
@@ -1762,8 +2453,7 @@ class MainWindow(QMainWindow):
         self._stop_ambilight()
         self._clear_effect_selection()
         self._power_on = True
-        self.power_btn.setText(self._t("power_on"))
-        self.power_btn.setIcon(make_nav_icon("power", "#ededed", 14))
+        self._sync_power_button()
         self._active_mode_key = "music"
 
         mode = self.audio_mode_combo.currentData() or "kick_flash"

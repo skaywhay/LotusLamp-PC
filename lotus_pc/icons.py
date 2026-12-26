@@ -119,10 +119,21 @@ def make_nav_icon(name: str, color: str = "#a1a1a6", size: int = 16) -> QIcon:
         p.drawLine(QPointF(2.5 * u, 4.5 * u), QPointF(13.5 * u, 4.5 * u))
         p.drawLine(QPointF(2.5 * u, 8.0 * u), QPointF(13.5 * u, 8.0 * u))
         p.drawLine(QPointF(2.5 * u, 11.5 * u), QPointF(13.5 * u, 11.5 * u))
-        p.setBrush(QColor("#0f0f10"))
-        p.drawEllipse(QRectF(4.2 * u, 3.1 * u, 2.8 * u, 2.8 * u))
-        p.drawEllipse(QRectF(9.2 * u, 6.6 * u, 2.8 * u, 2.8 * u))
-        p.drawEllipse(QRectF(5.6 * u, 10.1 * u, 2.8 * u, 2.8 * u))
+        knobs = (
+            QRectF(4.2 * u, 3.1 * u, 2.8 * u, 2.8 * u),
+            QRectF(9.2 * u, 6.6 * u, 2.8 * u, 2.8 * u),
+            QRectF(5.6 * u, 10.1 * u, 2.8 * u, 2.8 * u),
+        )
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 255))
+        for rect in knobs:
+            p.drawEllipse(rect)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for rect in knobs:
+            p.drawEllipse(rect)
 
     elif name == "power":
         p.drawLine(QPointF(8.0 * u, 2.4 * u), QPointF(8.0 * u, 7.6 * u))
@@ -132,6 +143,30 @@ def make_nav_icon(name: str, color: str = "#a1a1a6", size: int = 16) -> QIcon:
         p.drawArc(QRectF(2.8 * u, 2.8 * u, 10.4 * u, 10.4 * u), 35 * 16, 290 * 16)
         p.drawLine(QPointF(11.0 * u, 2.6 * u), QPointF(13.0 * u, 4.6 * u))
         p.drawLine(QPointF(13.0 * u, 4.6 * u), QPointF(10.6 * u, 5.4 * u))
+
+    elif name == "copy":
+        p.drawRoundedRect(QRectF(5.5 * u, 5.5 * u, 8.0 * u, 8.0 * u), 1.5 * u, 1.5 * u)
+        path = QPainterPath()
+        path.moveTo(4.0 * u, 10.5 * u)
+        path.lineTo(3.5 * u, 10.5 * u)
+        path.quadTo(2.5 * u, 10.5 * u, 2.5 * u, 9.5 * u)
+        path.lineTo(2.5 * u, 3.5 * u)
+        path.quadTo(2.5 * u, 2.5 * u, 3.5 * u, 2.5 * u)
+        path.lineTo(9.5 * u, 2.5 * u)
+        path.quadTo(10.5 * u, 2.5 * u, 10.5 * u, 3.5 * u)
+        path.lineTo(10.5 * u, 4.0 * u)
+        p.drawPath(path)
+
+    elif name == "check":
+        path = QPainterPath()
+        path.moveTo(3.2 * u, 8.4 * u)
+        path.lineTo(6.6 * u, 11.8 * u)
+        path.lineTo(13.0 * u, 4.4 * u)
+        p.drawPath(path)
+
+    elif name == "plus":
+        p.drawLine(QPointF(8.0 * u, 3.2 * u), QPointF(8.0 * u, 12.8 * u))
+        p.drawLine(QPointF(3.2 * u, 8.0 * u), QPointF(12.8 * u, 8.0 * u))
 
     p.end()
     pm.setDevicePixelRatio(scale)

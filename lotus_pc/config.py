@@ -47,6 +47,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "power_variant": "standard",
     "last_color": [255, 80, 0],
     "brightness": 100,
+    "user_presets": [],
     "ambilight": {
         "monitor": 1,
         "zone": "edges",
