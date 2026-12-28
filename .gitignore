@@ -14,6 +14,7 @@ build/
 dist/
 release/
 *.spec
+!LotusLampX.spec
 
 # Local shortcuts & personal config (contains device MAC address)
 *.lnk
