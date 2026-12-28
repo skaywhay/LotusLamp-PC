@@ -5,6 +5,7 @@ import math
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
+    QKeyEvent,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -31,6 +32,53 @@ def kelvin_to_rgb(kelvin: int) -> tuple[int, int, int]:
     )
 
 
+def estimate_kelvin_from_rgb(r: int, g: int, b: int) -> int | None:
+    """Return nearest Kelvin (2000..6500) if RGB is close to a Planckian white point, else None."""
+    peak = max(r, g, b)
+    if peak < 20:
+        return None
+    nr, ng, nb = r * 255.0 / peak, g * 255.0 / peak, b * 255.0 / peak
+    best_k = 4000
+    best_dist = 1e9
+    for k in range(2000, 6501, 50):
+        kr, kg, kb = kelvin_to_rgb(k)
+        d = (nr - kr) ** 2 + (ng - kg) ** 2 + (nb - kb) ** 2
+        if d < best_dist:
+            best_dist = d
+            best_k = k
+    return best_k if best_dist <= 900.0 else None
+
+
+def _draw_thumb(p: QPainter, cx: float, cy: float, fill: QColor, focused: bool = False) -> None:
+    """Shared high-contrast circular thumb reticle for color studio controls."""
+    if focused:
+        p.setPen(QPen(QColor("#ededed"), 1.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(cx, cy), 10.0, 10.0)
+
+    p.setPen(QPen(QColor(0, 0, 0, 140), 1.5))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QPointF(cx, cy), 8.2, 8.2)
+
+    p.setPen(QPen(QColor("#ededed"), 2.0))
+    p.setBrush(fill)
+    p.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
+
+    p.setPen(QPen(QColor("#141415"), 1.2))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QPointF(cx, cy), 4.8, 4.8)
+
+
+def _draw_color_chip(p: QPainter, rect: QRectF, rgb: tuple[int, int, int], radius: float) -> None:
+    """Shared rounded color chip with luma-adaptive contrast border."""
+    r, g, b = rgb
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    border = QColor(0, 0, 0, 68) if luma > 200 else QColor(255, 255, 255, 36)
+    p.setBrush(QColor(r, g, b))
+    p.setPen(QPen(border, 1.0))
+    p.drawRoundedRect(rect, radius, radius)
+
+
 class HSVColorPad(QWidget):
     """Interactive 2D Saturation (X) x Value (Y) hardware color canvas."""
 
@@ -46,6 +94,7 @@ class HSVColorPad(QWidget):
         self._cache_key: tuple[int, int, int, float] | None = None
         self.setMinimumHeight(164)
         self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def set_hsv(self, h: float, s: float, v: float) -> None:
         nh = max(0.0, min(1.0, float(h)))
@@ -81,17 +130,14 @@ class HSVColorPad(QWidget):
         clip.addRoundedRect(rect, 8.0, 8.0)
         p.setClipPath(clip)
 
-        # Layer 1: Pure hue fill
         pure = QColor.fromHsvF(self._hue % 1.0, 1.0, 1.0)
         p.fillRect(rect, pure)
 
-        # Layer 2: Horizontal white -> transparent (Saturation)
         sat_grad = QLinearGradient(rect.left(), 0.0, rect.right(), 0.0)
         sat_grad.setColorAt(0.0, QColor(255, 255, 255, 255))
         sat_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
         p.fillRect(rect, sat_grad)
 
-        # Layer 3: Vertical transparent -> black (Value)
         val_grad = QLinearGradient(0.0, rect.top(), 0.0, rect.bottom())
         val_grad.setColorAt(0.0, QColor(0, 0, 0, 0))
         val_grad.setColorAt(1.0, QColor(0, 0, 0, 255))
@@ -111,8 +157,27 @@ class HSVColorPad(QWidget):
         self.update()
         self.sv_changed.emit(self._sat, self._val)
 
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        step = 0.10 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 0.01
+        key = event.key()
+        if key == Qt.Key.Key_Left:
+            self._sat = max(0.0, self._sat - step)
+        elif key == Qt.Key.Key_Right:
+            self._sat = min(1.0, self._sat + step)
+        elif key == Qt.Key.Key_Up:
+            self._val = min(1.0, self._val + step)
+        elif key == Qt.Key.Key_Down:
+            self._val = max(0.0, self._val - step)
+        else:
+            super().keyPressEvent(event)
+            return
+        self.update()
+        self.sv_changed.emit(self._sat, self._val)
+        event.accept()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus()
             self._dragging = True
             self._pick_from_pos(event.position())
             event.accept()
@@ -140,30 +205,17 @@ class HSVColorPad(QWidget):
         rect = self._pad_rect()
         p.drawPixmap(0, 0, self._ensure_cache())
 
-        # Quiet hardware hairline border
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor("#2e2e34"), 1.0))
+        border_col = QColor("#6c6c75") if self.hasFocus() else QColor("#2e2e34")
+        p.setPen(QPen(border_col, 1.0))
         p.drawRoundedRect(rect, 8.0, 8.0)
 
-        # High-contrast circular reticle cursor
         cx = rect.left() + self._sat * rect.width()
         cy = rect.top() + (1.0 - self._val) * rect.height()
         cx = max(rect.left() + 8.0, min(rect.right() - 8.0, cx))
         cy = max(rect.top() + 8.0, min(rect.bottom() - 8.0, cy))
         cur = QColor.fromHsvF(self._hue % 1.0, self._sat, self._val)
-
-        p.setPen(QPen(QColor(0, 0, 0, 140), 1.5))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(QPointF(cx, cy), 8.2, 8.2)
-
-        p.setPen(QPen(QColor("#ededed"), 2.0))
-        p.setBrush(cur)
-        p.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
-
-        p.setPen(QPen(QColor("#141415"), 1.2))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(QPointF(cx, cy), 4.8, 4.8)
-
+        _draw_thumb(p, cx, cy, cur, focused=self.hasFocus())
         p.end()
 
 
@@ -178,6 +230,7 @@ class HueStrip(QWidget):
         self._dragging = False
         self.setFixedHeight(20)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def set_hue(self, h: float) -> None:
         self._hue = max(0.0, min(1.0, float(h)))
@@ -193,8 +246,22 @@ class HueStrip(QWidget):
         self.update()
         self.hue_changed.emit(self._hue)
 
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        step = 0.05 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 0.01
+        if event.key() == Qt.Key.Key_Left:
+            self._hue = (self._hue - step) % 1.0
+        elif event.key() == Qt.Key.Key_Right:
+            self._hue = (self._hue + step) % 1.0
+        else:
+            super().keyPressEvent(event)
+            return
+        self.update()
+        self.hue_changed.emit(self._hue)
+        event.accept()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus()
             self._dragging = True
             self._pick_from_pos(event.position())
             event.accept()
@@ -232,20 +299,7 @@ class HueStrip(QWidget):
         track = self._track_rect()
         cx = track.left() + self._hue * track.width()
         cy = self.height() * 0.5
-        thumb_fill = QColor.fromHsvF(self._hue % 1.0, 1.0, 1.0)
-
-        p.setPen(QPen(QColor(0, 0, 0, 140), 1.5))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(QPointF(cx, cy), 8.2, 8.2)
-
-        p.setPen(QPen(QColor("#ededed"), 2.0))
-        p.setBrush(thumb_fill)
-        p.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
-
-        p.setPen(QPen(QColor("#141415"), 1.2))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(QPointF(cx, cy), 4.8, 4.8)
-
+        _draw_thumb(p, cx, cy, QColor.fromHsvF(self._hue % 1.0, 1.0, 1.0), focused=self.hasFocus())
         p.end()
 
 
@@ -263,6 +317,7 @@ class KelvinBar(QWidget):
         self._dragging = False
         self.setFixedHeight(20)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def set_kelvin(self, kelvin: int) -> None:
         self._kelvin = max(self.MIN_K, min(self.MAX_K, int(kelvin)))
@@ -280,8 +335,23 @@ class KelvinBar(QWidget):
         self.update()
         self.kelvin_changed.emit(self._kelvin, r, g, b)
 
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        step = 250 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 50
+        if event.key() == Qt.Key.Key_Left:
+            self._kelvin = max(self.MIN_K, self._kelvin - step)
+        elif event.key() == Qt.Key.Key_Right:
+            self._kelvin = min(self.MAX_K, self._kelvin + step)
+        else:
+            super().keyPressEvent(event)
+            return
+        r, g, b = kelvin_to_rgb(self._kelvin)
+        self.update()
+        self.kelvin_changed.emit(self._kelvin, r, g, b)
+        event.accept()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus()
             self._dragging = True
             self._pick_from_pos(event.position())
             event.accept()
@@ -319,7 +389,6 @@ class KelvinBar(QWidget):
         p.setPen(QPen(QColor("#2a2a30"), 1.0))
         p.drawRoundedRect(bar, 6.0, 6.0)
 
-        # Subtle hardware reference ticks (2700K, 4000K, 5500K)
         track = self._track_rect()
         p.setPen(QPen(QColor(20, 20, 21, 90), 1.0))
         for mark_k in (2700, 4000, 5500):
@@ -331,19 +400,7 @@ class KelvinBar(QWidget):
         cx = track.left() + ratio * track.width()
         cy = self.height() * 0.5
         kr, kg, kb = kelvin_to_rgb(self._kelvin)
-
-        p.setPen(QPen(QColor(0, 0, 0, 140), 1.5))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(QPointF(cx, cy), 8.2, 8.2)
-
-        p.setPen(QPen(QColor("#ededed"), 2.0))
-        p.setBrush(QColor(kr, kg, kb))
-        p.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
-
-        p.setPen(QPen(QColor("#141415"), 1.2))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(QPointF(cx, cy), 4.8, 4.8)
-
+        _draw_thumb(p, cx, cy, QColor(kr, kg, kb), focused=self.hasFocus())
         p.end()
 
 
@@ -363,12 +420,7 @@ class HexSwatchPreview(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r, g, b = self._rgb
-        luma = 0.299 * r + 0.587 * g + 0.114 * b
-        border = QColor(0, 0, 0, 64) if luma > 200 else QColor(255, 255, 255, 36)
-        p.setBrush(QColor(r, g, b))
-        p.setPen(QPen(border, 1.0))
-        p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), 8.0, 8.0)
+        _draw_color_chip(p, QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), self._rgb, 8.0)
         p.end()
 
 
@@ -383,46 +435,58 @@ class _PresetColorDot(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r, g, b = self._rgb
-        luma = 0.299 * r + 0.587 * g + 0.114 * b
-        border = QColor(0, 0, 0, 70) if luma > 200 else QColor(255, 255, 255, 36)
-        p.setBrush(QColor(r, g, b))
-        p.setPen(QPen(border, 1.0))
-        p.drawRoundedRect(QRectF(0.5, 0.5, 15.0, 15.0), 4.0, 4.0)
+        _draw_color_chip(p, QRectF(0.5, 0.5, 15.0, 15.0), self._rgb, 4.0)
         p.end()
 
 
 class UserPresetChip(QFrame):
-    """Compact saved color preset chip with click-to-apply and remove button."""
+    """Compact saved preset chip: click to apply, double-click to rename, X to remove."""
 
-    selected = Signal(int, int, int)
-    removed = Signal(int, int, int)
+    selected = Signal(int)
+    removed = Signal(int)
+    rename_requested = Signal(int)
 
     def __init__(
         self,
+        preset_index: int,
+        name: str,
         rgb: tuple[int, int, int],
+        brightness: int = 100,
         remove_tooltip: str = "",
+        rename_tooltip: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._index = int(preset_index)
+        self._name = (name or "").strip()
         self._rgb = rgb
+        self._brightness = max(0, min(100, int(brightness)))
+
         self.setObjectName("presetChip")
         self.setProperty("active", False)
         self.setFixedHeight(34)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if rename_tooltip:
+            self.setToolTip(rename_tooltip)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 0, 6, 0)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
 
         dot = _PresetColorDot(rgb)
         lay.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
 
         r, g, b = rgb
-        lbl = QLabel(f"#{r:02X}{g:02X}{b:02X}")
-        lbl.setObjectName("monoMeta")
+        display = self._name if self._name else f"#{r:02X}{g:02X}{b:02X}"
+        lbl = QLabel(display)
+        lbl.setObjectName("monoMeta" if not self._name else "secondaryText")
         lbl.setStyleSheet("color: #ededed;")
         lay.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        br_lbl = QLabel(f"{self._brightness}%")
+        br_lbl.setObjectName("monoMeta")
+        br_lbl.setStyleSheet("color: #8a8a91; font-size: 11px;")
+        lay.addWidget(br_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._rm_btn = QPushButton("×")
         self._rm_btn.setObjectName("presetRemoveBtn")
@@ -430,12 +494,20 @@ class UserPresetChip(QFrame):
         self._rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         if remove_tooltip:
             self._rm_btn.setToolTip(remove_tooltip)
-        self._rm_btn.clicked.connect(lambda _=False: self.removed.emit(*self._rgb))
+        self._rm_btn.clicked.connect(lambda _=False: self.removed.emit(self._index))
         lay.addWidget(self._rm_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    @property
+    def preset_index(self) -> int:
+        return self._index
 
     @property
     def rgb(self) -> tuple[int, int, int]:
         return self._rgb
+
+    @property
+    def brightness(self) -> int:
+        return self._brightness
 
     def set_selected(self, active: bool) -> None:
         if bool(self.property("active")) != active:
@@ -443,13 +515,22 @@ class UserPresetChip(QFrame):
             self.style().unpolish(self)
             self.style().polish(self)
 
-    def set_remove_tooltip(self, text: str) -> None:
-        self._rm_btn.setToolTip(text)
+    def set_tooltips(self, remove_tip: str, rename_tip: str) -> None:
+        self._rm_btn.setToolTip(remove_tip)
+        self.setToolTip(rename_tip)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            if not self._rm_btn.geometry().contains(event.position().toPoint()):
+                self.rename_requested.emit(self._index)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             if not self._rm_btn.geometry().contains(event.position().toPoint()):
-                self.selected.emit(*self._rgb)
+                self.selected.emit(self._index)
                 event.accept()
                 return
         super().mouseReleaseEvent(event)

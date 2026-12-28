@@ -33,43 +33,12 @@ if (-not (Test-Path $ico)) {
     if ($LASTEXITCODE -ne 0) { throw "Failed to generate app icon" }
 }
 
-# 2. Collect VC++ runtime DLLs so clean Windows PCs without VC++ Redistributable launch cleanly
-$vcArgs = @()
-foreach ($dll in @("msvcp140.dll", "msvcp140_1.dll", "concrt140.dll")) {
-    $src = "C:\Windows\System32\$dll"
-    if (Test-Path $src) {
-        $vcArgs += "--add-binary"
-        $vcArgs += "$src;."
-    }
-}
-
 $stageDir = Join-Path $PSScriptRoot ("build\stage_" + (Get-Date -Format "yyyyMMdd_HHmmss"))
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
-Write-Host "Building LotusLampX.exe into $stageDir..."
-& $pyi --noconfirm --onedir --windowed `
-    --distpath $stageDir `
-    --name LotusLampX `
-    --icon assets\lotuslamp.ico `
-    --collect-submodules bleak.backends.winrt `
-    --collect-submodules pynput.keyboard `
-    --collect-all proctap `
-    @vcArgs `
-    --exclude-module PySide6.QtWebEngineCore `
-    --exclude-module PySide6.QtWebEngineWidgets `
-    --exclude-module PySide6.QtWebEngineQuick `
-    --exclude-module PySide6.QtPdf `
-    --exclude-module PySide6.QtPdfWidgets `
-    --exclude-module PySide6.Qt3DCore `
-    --exclude-module PySide6.Qt3DRender `
-    --exclude-module PySide6.QtMultimedia `
-    --exclude-module PySide6.QtCharts `
-    --exclude-module PySide6.QtQml `
-    --exclude-module PySide6.QtQuick `
-    --exclude-module PySide6.QtSql `
-    --exclude-module PySide6.QtSvg `
-    --exclude-module PySide6.QtTest `
-    main.py
+# 2. Build using LotusLampX.spec as single source of truth
+Write-Host "Building LotusLampX.exe into $stageDir via LotusLampX.spec..."
+& $pyi --noconfirm --distpath $stageDir LotusLampX.spec
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 
 $appDir = Join-Path $stageDir "LotusLampX"
@@ -83,7 +52,7 @@ if ($proc.ExitCode -ne 0) {
     throw "LotusLampX.exe --check failed with exit code $($proc.ExitCode)"
 }
 
-# 3b. Create Portable ZIP (no installer / no %TEMP% extraction issues)
+# 3b. Create Portable ZIP
 New-Item -ItemType Directory -Path ".\release" -Force | Out-Null
 $portableZip = Join-Path $PSScriptRoot "release\LotusLampX-Portable-$Version.zip"
 if (Test-Path $portableZip) { Remove-Item $portableZip -Force }
@@ -114,6 +83,18 @@ Write-Host "Compiling installer with $iscc..."
 & $iscc "/DMyAppVersion=$Version" "/DAppSourceDir=$appDir" ".\installer\LotusLampX.iss"
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
 
-$out = Get-ChildItem ".\release\LotusLampX-Setup-$Version.exe" | Select-Object -First 1
+$setupExe = Join-Path $PSScriptRoot "release\LotusLampX-Setup-$Version.exe"
+$out = Get-Item $setupExe
 $mb = [math]::Round($out.Length / 1MB, 2)
 Write-Host "Release installer ready: $($out.FullName) ($mb MB)"
+
+# 5. Generate SHA256SUMS.txt for release integrity verification
+$sumsPath = Join-Path $PSScriptRoot "release\SHA256SUMS.txt"
+$lines = @()
+foreach ($artifact in @($setupExe, $portableZip)) {
+    $h = (Get-FileHash -Path $artifact -Algorithm SHA256).Hash.ToLower()
+    $name = [System.IO.Path]::GetFileName($artifact)
+    $lines += "$h  $name"
+}
+Set-Content -Path $sumsPath -Value ($lines -join "`n") -Encoding UTF8
+Write-Host "Checksums written to $sumsPath"

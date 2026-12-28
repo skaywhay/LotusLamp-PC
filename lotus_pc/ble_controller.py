@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from enum import Enum
 import threading
 import time
 from typing import Callable
@@ -9,6 +10,16 @@ from bleak import BleakClient, BleakScanner
 
 from . import protocol
 
+
+class BLEState(str, Enum):
+    DISCONNECTED = "disconnected"
+    SCANNING = "scanning"
+    CONNECTING = "connecting"
+    CONNECTED = "connected"
+    RECONNECTING = "reconnecting"
+    ERROR = "error"
+
+
 PREFERRED_CHAR_UUIDS = (
     "0000fff3-0000-1000-8000-00805f9b34fb",
     "0000ae01-0000-1000-8000-00805f9b34fb",
@@ -16,7 +27,8 @@ PREFERRED_CHAR_UUIDS = (
 )
 PREFERRED_SERVICE_HINTS = ("0000fff0", "00002022", "0000ae00", "0000ffe0")
 MR_STAR_SERVICE_UUID = "00002022-0000-1000-8000-00805f9b34fb"
-LIKELY_NAME_TOKENS = (
+
+STRONG_NAME_TOKENS = (
     "MELK",
     "ELK-",
     "ELK_",
@@ -25,55 +37,75 @@ LIKELY_NAME_TOKENS = (
     "MR-",
     "MR_",
     "MR STAR",
-    "LED",
     "QHM",
     "TRIONES",
     "BLEDOM",
     "BLEDOB",
 )
+WEAK_NAME_TOKENS = ("LED",)
+LIKELY_NAME_TOKENS = STRONG_NAME_TOKENS + WEAK_NAME_TOKENS
 
 
-def is_likely_strip_name(name: str) -> bool:
+def strip_name_rank(name: str | None) -> int:
+    """Return 2 for strong LED controller token, 1 for generic 'LED', 0 otherwise."""
     upper = (name or "").upper()
-    return any(tok in upper for tok in LIKELY_NAME_TOKENS)
+    if any(tok in upper for tok in STRONG_NAME_TOKENS):
+        return 2
+    if any(tok in upper for tok in WEAK_NAME_TOKENS):
+        return 1
+    return 0
 
 
-def _format_ble_error(exc: Exception, name: str) -> str:
+def is_likely_strip_name(name: str | None) -> bool:
+    return strip_name_rank(name) > 0
+
+
+def _classify_ble_error(exc: Exception, name: str) -> tuple[str, dict]:
     text = str(exc).lower()
     if "not found" in text or "unreachable" in text or "no device" in text:
-        reason = "лента не найдена в эфире (проверьте питание или закройте приложение на телефоне)"
-    elif "timeout" in text or isinstance(exc, asyncio.TimeoutError):
-        reason = "таймаут ответа Bluetooth (возможно, лента занята телефоном)"
-    elif "radio" in text or "turned off" in text or ("bluetooth" in text and "off" in text):
-        reason = "Bluetooth на ПК выключен или недоступен"
-    else:
-        reason = str(exc) or exc.__class__.__name__
-    return f"Не удалось подключиться к {name}: {reason}"
+        return "ble_err_not_found", {"name": name}
+    if "timeout" in text or isinstance(exc, asyncio.TimeoutError):
+        return "ble_err_timeout", {"name": name}
+    if "radio" in text or "turned off" in text or ("bluetooth" in text and "off" in text):
+        return "ble_err_bt_off", {"name": name}
+    reason = str(exc) or exc.__class__.__name__
+    return "ble_err_generic", {"name": name, "reason": reason}
 
 
 class BLEController:
     """Thread-safe BLE controller supporting LotusLamp X (ELK/MELK) and MR. Star (GATT--DEMO)."""
 
-    MIN_COLOR_INTERVAL = 0.04  # 40 ms throttle (25 Hz)
+    DEFAULT_COLOR_INTERVAL_MS = 40
     MAX_WRITE_FAILS = 3
+    RECONNECT_BACKOFFS = (1.5, 2.5, 4.0, 6.0, 8.0, 15.0, 30.0, 60.0)
 
     def __init__(
         self,
-        on_status: Callable[[bool, str], None] | None = None,
+        on_status: Callable[[BLEState, str, dict], None] | None = None,
         on_devices: Callable[[list[dict]], None] | None = None,
-        on_error: Callable[[str], None] | None = None,
+        on_error: Callable[[str, dict], None] | None = None,
         on_protocol: Callable[[str], None] | None = None,
+        on_event: Callable[[str, str, dict], None] | None = None,
         protocol_mode: str = "auto",
         color_order: str = "RGB",
+        gamma_enabled: bool = False,
+        gamma_value: float = 2.0,
+        color_interval_ms: int = 40,
+        master_brightness: int = 100,
     ) -> None:
         self._on_status = on_status
         self._on_devices = on_devices
         self._on_error = on_error
         self._on_protocol = on_protocol
+        self._on_event = on_event
 
         self._protocol_mode: str = protocol_mode if protocol_mode in ("auto", "lotus", "mr_star") else "auto"
         self._active_protocol: str = "mr_star" if self._protocol_mode == "mr_star" else "lotus"
         self._color_order: str = color_order.upper() if color_order and color_order.upper() in protocol.COLOR_ORDERS else "RGB"
+        self._gamma_enabled: bool = bool(gamma_enabled)
+        self._gamma_value: float = max(1.0, min(3.0, float(gamma_value)))
+        self._color_interval: float = max(0.02, min(0.08, int(color_interval_ms) / 1000.0))
+        self._master_brightness: int = max(0, min(100, int(master_brightness)))
         self._last_mr_star_br: int | None = None
 
         self._loop = asyncio.new_event_loop()
@@ -86,16 +118,20 @@ class BLEController:
         self._manual_disconnect: bool = False
         self._reconnecting: bool = False
         self._shutting_down: bool = False
+        self._state: BLEState = BLEState.DISCONNECTED
 
         # Serialization & failure tracking
         self._conn_lock: asyncio.Lock | None = None
+        self._write_lock: asyncio.Lock | None = None
+        self._resume_event: asyncio.Event | None = None
         self._connect_generation: int = 0
         self._write_fail_count: int = 0
 
-        # Coalesced color state
+        # Coalesced color state with monotonic epoch (prevents stale overwrite of effects)
         self._color_lock = threading.Lock()
-        self._pending_color: tuple[int, int, int] | None = None
-        self._last_sent_color: tuple[int, int, int] | None = None
+        self._pending_color: tuple[int, int, int, bool] | None = None
+        self._last_sent_color: tuple[int, int, int, bool] | None = None
+        self._color_epoch: int = 0
         self._last_color_ts: float = 0.0
         self._color_event: asyncio.Event | None = None
 
@@ -104,14 +140,26 @@ class BLEController:
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
         self._conn_lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
         self._color_event = asyncio.Event()
+        self._resume_event = asyncio.Event()
         self._loop.create_task(self._color_pump())
         self._loop.run_forever()
 
-    def _emit_status(self, connected: bool, message: str) -> None:
+    def _emit_event(self, level: str, code: str, params: dict | None = None) -> None:
+        if self._on_event:
+            try:
+                self._on_event(level, code, params or {})
+            except Exception:
+                pass
+
+    def _emit_status(self, state: BLEState, code: str, params: dict | None = None) -> None:
+        self._state = state
+        p = params or {}
+        self._emit_event("info" if state != BLEState.ERROR else "error", code, p)
         if self._on_status:
             try:
-                self._on_status(connected, message)
+                self._on_status(state, code, p)
             except Exception:
                 pass
 
@@ -122,10 +170,12 @@ class BLEController:
             except Exception:
                 pass
 
-    def _emit_error(self, message: str) -> None:
+    def _emit_error(self, code: str, params: dict | None = None) -> None:
+        p = params or {}
+        self._emit_event("error", code, p)
         if self._on_error:
             try:
-                self._on_error(message)
+                self._on_error(code, p)
             except Exception:
                 pass
 
@@ -139,6 +189,10 @@ class BLEController:
     @property
     def is_connected(self) -> bool:
         return bool(self._client and self._client.is_connected and self._write_uuid)
+
+    @property
+    def state(self) -> BLEState:
+        return self._state
 
     @property
     def active_protocol(self) -> str:
@@ -166,7 +220,18 @@ class BLEController:
         with self._color_lock:
             last = self._last_sent_color
         if last is not None and self.is_connected:
-            self.set_color(*last, force=True)
+            self.set_color(last[0], last[1], last[2], force=True, raw=last[3])
+
+    def set_gamma(self, enabled: bool, gamma: float = 2.0) -> None:
+        self._gamma_enabled = bool(enabled)
+        self._gamma_value = max(1.0, min(3.0, float(gamma)))
+        with self._color_lock:
+            last = self._last_sent_color
+        if last is not None and not last[3] and self.is_connected:
+            self.set_color(last[0], last[1], last[2], force=True, raw=False)
+
+    def set_color_interval_ms(self, ms: int) -> None:
+        self._color_interval = max(0.02, min(0.08, int(ms) / 1000.0))
 
     def _detect_protocol(self, client: BleakClient, name: str) -> str:
         if self._protocol_mode in ("lotus", "mr_star"):
@@ -200,7 +265,23 @@ class BLEController:
         self._manual_disconnect = True
         self._target_address = None
         self._connect_generation += 1
+        if self._resume_event is not None:
+            self._loop.call_soon_threadsafe(self._resume_event.set)
         asyncio.run_coroutine_threadsafe(self._disconnect_locked(), self._loop)
+
+    def on_system_resume(self) -> None:
+        """Called on Windows WM_POWERBROADCAST resume to wake reconnect immediately."""
+        if self._shutting_down or self._manual_disconnect or not self._target_address:
+            return
+        self._emit_event("info", "ble_system_resume", {})
+        if self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self._on_system_resume_async(), self._loop)
+
+    async def _on_system_resume_async(self) -> None:
+        if self._resume_event is not None:
+            self._resume_event.set()
+        if not self.is_connected and self._target_address and not self._manual_disconnect:
+            self._trigger_reconnect()
 
     def send_command(self, data: bytes) -> None:
         asyncio.run_coroutine_threadsafe(self._write_raw(data), self._loop)
@@ -212,14 +293,23 @@ class BLEController:
             self.send_command(protocol.cmd_power(on, variant))
 
     def set_brightness(self, percent: int) -> None:
+        pct = max(0, min(100, int(percent)))
+        self._master_brightness = pct
         if self._active_protocol == "mr_star":
-            self._last_mr_star_br = max(0, min(100, int(percent)))
-            self.send_command(protocol.mr_star_brightness(percent))
+            with self._color_lock:
+                last = self._last_sent_color
+            if last is not None:
+                _, eff_pct = protocol.mr_star_color(last[0], last[1], last[2], master_brightness=pct)
+            else:
+                eff_pct = pct
+            self._last_mr_star_br = eff_pct
+            self.send_command(protocol.mr_star_brightness(eff_pct))
         else:
-            self.send_command(protocol.cmd_brightness(percent))
+            self.send_command(protocol.cmd_brightness(pct))
 
     def set_effect(self, mode_id: int) -> None:
         with self._color_lock:
+            self._color_epoch += 1
             self._pending_color = None
             self._last_sent_color = None
         if self._active_protocol == "mr_star":
@@ -233,12 +323,12 @@ class BLEController:
         else:
             self.send_command(protocol.cmd_speed(percent))
 
-    def set_color(self, r: int, g: int, b: int, force: bool = False) -> None:
-        rgb = (max(0, min(255, int(r))), max(0, min(255, int(g))), max(0, min(255, int(b))))
+    def set_color(self, r: int, g: int, b: int, force: bool = False, raw: bool = False) -> None:
+        item = (max(0, min(255, int(r))), max(0, min(255, int(g))), max(0, min(255, int(b))), bool(raw))
         with self._color_lock:
-            if not force and rgb == self._last_sent_color and self._pending_color is None:
+            if not force and item == self._last_sent_color and self._pending_color is None:
                 return
-            self._pending_color = rgb
+            self._pending_color = item
             if force:
                 self._last_sent_color = None
         if self._color_event is not None:
@@ -253,6 +343,8 @@ class BLEController:
         if self._loop.is_running():
             if self._color_event is not None:
                 self._loop.call_soon_threadsafe(self._color_event.set)
+            if self._resume_event is not None:
+                self._loop.call_soon_threadsafe(self._resume_event.set)
             fut = asyncio.run_coroutine_threadsafe(self._shutdown_async(), self._loop)
             try:
                 fut.result(timeout=2.0)
@@ -274,10 +366,15 @@ class BLEController:
             self._conn_lock = asyncio.Lock()
         return self._conn_lock
 
+    async def _ensure_write_lock(self) -> asyncio.Lock:
+        if self._write_lock is None:
+            self._write_lock = asyncio.Lock()
+        return self._write_lock
+
     async def _scan_async(self, timeout: float) -> None:
         lock = await self._ensure_lock()
         async with lock:
-            self._emit_status(self.is_connected, "Сканирование Bluetooth LE...")
+            self._emit_status(BLEState.SCANNING, "ble_scanning")
             try:
                 discovered = await BleakScanner.discover(timeout=timeout, return_adv=True)
                 devices: list[dict] = []
@@ -285,24 +382,29 @@ class BLEController:
                     name = (dev.name or (adv.local_name if adv else "") or "").strip()
                     rssi = adv.rssi if adv and adv.rssi is not None else -100
                     adv_uuids = [u.lower() for u in (adv.service_uuids or [])] if adv else []
-                    likely = is_likely_strip_name(name) or (MR_STAR_SERVICE_UUID in adv_uuids)
+                    rank = 2 if (strip_name_rank(name) == 2 or MR_STAR_SERVICE_UUID in adv_uuids) else strip_name_rank(name)
+                    likely = rank > 0
                     if name or likely:
                         devices.append({
                             "address": addr,
                             "name": name or addr,
                             "rssi": rssi,
                             "likely": likely,
+                            "likely_rank": rank,
                         })
-                devices.sort(key=lambda d: (not d["likely"], -d["rssi"], d["name"]))
+                devices.sort(key=lambda d: (-d["likely_rank"], -d["rssi"], d["name"]))
                 self._emit_devices(devices)
                 if self.is_connected:
                     proto_tag = "MR. Star" if self._active_protocol == "mr_star" else "Lotus"
-                    self._emit_status(True, f"Подключено: {self._target_name} ({proto_tag})")
+                    self._emit_status(BLEState.CONNECTED, "ble_connected", {"name": self._target_name, "proto": proto_tag})
                 else:
-                    self._emit_status(False, f"Найдено устройств: {len(devices)}")
+                    self._emit_status(BLEState.DISCONNECTED, "ble_found", {"count": len(devices)})
             except Exception as exc:
-                self._emit_error(f"Ошибка сканирования BLE: {exc}")
-                self._emit_status(self.is_connected, "Ошибка сканирования")
+                self._emit_error("ble_scan_error", {"error": str(exc)})
+                self._emit_status(
+                    BLEState.CONNECTED if self.is_connected else BLEState.ERROR,
+                    "ble_scan_failed",
+                )
 
     def _pick_write_characteristic(self, client: BleakClient) -> tuple[str | None, bool]:
         all_chars = []
@@ -313,21 +415,18 @@ class BLEController:
                 if "write-without-response" in props or "write" in props:
                     all_chars.append((svc_uuid, char.uuid.lower(), props))
 
-        # 1. Exact preferred UUIDs
         for pref in PREFERRED_CHAR_UUIDS:
             for _, cuuid, props in all_chars:
                 if cuuid == pref:
                     use_resp = "write-without-response" not in props
                     return cuuid, use_resp
 
-        # 2. Any writable characteristic in preferred services
         for hint in PREFERRED_SERVICE_HINTS:
             for suuid, cuuid, props in all_chars:
                 if suuid.startswith(hint):
                     use_resp = "write-without-response" not in props
                     return cuuid, use_resp
 
-        # 3. Fallback to first writable characteristic
         if all_chars:
             _, cuuid, props = all_chars[0]
             use_resp = "write-without-response" not in props
@@ -342,29 +441,43 @@ class BLEController:
         self._write_uuid = None
         if self._shutting_down or self._manual_disconnect:
             return
-        self._emit_status(False, "Соединение потеряно, переподключение...")
+        self._emit_status(BLEState.RECONNECTING, "ble_lost")
         self._trigger_reconnect()
 
     def _trigger_reconnect(self) -> None:
         if self._target_address and not self._reconnecting and not self._manual_disconnect and not self._shutting_down:
             self._loop.create_task(self._auto_reconnect())
 
+    async def _sleep_or_resume(self, delay: float) -> None:
+        if self._resume_event is None:
+            await asyncio.sleep(delay)
+            return
+        self._resume_event.clear()
+        try:
+            await asyncio.wait_for(self._resume_event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+
     async def _auto_reconnect(self) -> None:
         self._reconnecting = True
-        backoffs = (1.5, 2.5, 4.0, 6.0, 8.0)
         try:
             gen = self._connect_generation
-            for idx, delay in enumerate(backoffs, start=1):
-                if self._manual_disconnect or self._shutting_down or not self._target_address:
+            attempt = 0
+            while not self._manual_disconnect and not self._shutting_down and self._target_address:
+                if gen != self._connect_generation or self.is_connected:
                     return
-                if gen != self._connect_generation:
-                    return
-                await asyncio.sleep(delay)
+                delay = self.RECONNECT_BACKOFFS[min(attempt, len(self.RECONNECT_BACKOFFS) - 1)]
+                attempt += 1
+                await self._sleep_or_resume(delay)
                 if self._manual_disconnect or self._shutting_down or not self._target_address:
                     return
                 if gen != self._connect_generation or self.is_connected:
                     return
-                self._emit_status(False, f"Переподключение к {self._target_name} ({idx}/{len(backoffs)})...")
+                self._emit_status(
+                    BLEState.RECONNECTING,
+                    "ble_reconnecting",
+                    {"name": self._target_name, "attempt": attempt},
+                )
                 ok = await self._connect_async(
                     self._target_address,
                     self._target_name,
@@ -373,8 +486,6 @@ class BLEController:
                 )
                 if ok:
                     return
-            if not self._manual_disconnect and not self._shutting_down and gen == self._connect_generation:
-                self._emit_status(False, "Отключено (не удалось переподключиться)")
         finally:
             self._reconnecting = False
 
@@ -427,9 +538,13 @@ class BLEController:
 
                 if not is_retry:
                     if attempt == 1:
-                        self._emit_status(False, f"Подключение к {name}...")
+                        self._emit_status(BLEState.CONNECTING, "ble_connecting", {"name": name})
                     else:
-                        self._emit_status(False, f"Повтор подключения к {name} ({attempt}/{max_attempts})...")
+                        self._emit_status(
+                            BLEState.CONNECTING,
+                            "ble_retrying",
+                            {"name": name, "attempt": attempt, "max_attempts": max_attempts},
+                        )
 
                 client: BleakClient | None = None
                 try:
@@ -448,8 +563,8 @@ class BLEController:
                     char_uuid, use_resp = self._pick_write_characteristic(client)
                     if not char_uuid:
                         await client.disconnect()
-                        self._emit_error("У устройства не найдена характеристика для записи команд.")
-                        self._emit_status(False, "Несовместимое устройство")
+                        self._emit_error("ble_no_write_char", {})
+                        self._emit_status(BLEState.ERROR, "ble_incompatible")
                         return False
 
                     self._client = client
@@ -464,7 +579,7 @@ class BLEController:
                     self._emit_protocol(detected)
 
                     proto_tag = "MR. Star" if detected == "mr_star" else "Lotus"
-                    self._emit_status(True, f"Подключено: {name} ({proto_tag})")
+                    self._emit_status(BLEState.CONNECTED, "ble_connected", {"name": name, "proto": proto_tag})
                     return True
                 except Exception as exc:
                     last_exc = exc
@@ -478,9 +593,9 @@ class BLEController:
                         await asyncio.sleep(0.8 * attempt)
 
             if not is_retry and last_exc is not None:
-                friendly = _format_ble_error(last_exc, name)
-                self._emit_status(False, friendly)
-                self._emit_error(friendly)
+                code, params = _classify_ble_error(last_exc, name)
+                self._emit_status(BLEState.ERROR, code, params)
+                self._emit_error(code, params)
             return False
 
     async def _disconnect_locked(self) -> None:
@@ -501,27 +616,32 @@ class BLEController:
             except Exception:
                 pass
         if not silent:
-            self._emit_status(False, "Отключено")
+            self._emit_status(BLEState.DISCONNECTED, "ble_disconnected")
 
     async def _write_raw(self, data: bytes) -> None:
         if not self.is_connected or self._client is None or self._write_uuid is None:
             return
-        try:
-            await self._client.write_gatt_char(
-                self._write_uuid,
-                data,
-                response=self._write_with_response,
-            )
-            self._write_fail_count = 0
-        except Exception as exc:
-            self._write_fail_count += 1
-            if self._write_fail_count == 1:
-                self._emit_error(f"Сбой отправки команды: {exc}")
-            if self._write_fail_count >= self.MAX_WRITE_FAILS and not self._manual_disconnect and not self._shutting_down:
+        wlock = await self._ensure_write_lock()
+        async with wlock:
+            if not self.is_connected or self._client is None or self._write_uuid is None:
+                return
+            try:
+                await self._client.write_gatt_char(
+                    self._write_uuid,
+                    data,
+                    response=self._write_with_response,
+                )
                 self._write_fail_count = 0
-                await self._disconnect_async(silent=True)
-                self._emit_status(False, "Связь с лентой зависла, переподключение...")
-                self._trigger_reconnect()
+            except Exception as exc:
+                self._write_fail_count += 1
+                self._emit_event("warn", "ble_write_fail", {"error": str(exc), "count": self._write_fail_count})
+                if self._write_fail_count >= 2:
+                    self._emit_error("ble_write_fail", {"error": str(exc)})
+                if self._write_fail_count >= self.MAX_WRITE_FAILS and not self._manual_disconnect and not self._shutting_down:
+                    self._write_fail_count = 0
+                    await self._disconnect_async(silent=True)
+                    self._emit_status(BLEState.RECONNECTING, "ble_stalled")
+                    self._trigger_reconnect()
 
     async def _color_pump(self) -> None:
         while not self._shutting_down:
@@ -533,25 +653,40 @@ class BLEController:
 
             while not self._shutting_down:
                 with self._color_lock:
-                    rgb = self._pending_color
+                    item = self._pending_color
                     self._pending_color = None
-                if rgb is None:
+                    epoch = self._color_epoch
+                if item is None:
                     break
-                if rgb == self._last_sent_color:
+                if item == self._last_sent_color:
                     continue
 
+                interval = self._color_interval
                 elapsed = time.monotonic() - self._last_color_ts
-                if elapsed < self.MIN_COLOR_INTERVAL:
-                    await asyncio.sleep(self.MIN_COLOR_INTERVAL - elapsed)
+                if elapsed < interval:
+                    await asyncio.sleep(interval - elapsed)
                     with self._color_lock:
+                        if self._color_epoch != epoch:
+                            # set_effect() was invoked while sleeping; discard stale color
+                            continue
                         if self._pending_color is not None:
-                            rgb = self._pending_color
+                            item = self._pending_color
                             self._pending_color = None
 
+                with self._color_lock:
+                    if self._color_epoch != epoch:
+                        continue
+
                 if self.is_connected:
-                    out_rgb = protocol.remap_rgb(*rgb, self._color_order)
+                    r, g, b, raw = item
+                    if not raw and self._gamma_enabled:
+                        r, g, b = protocol.apply_gamma(r, g, b, self._gamma_value)
+                    out_rgb = protocol.remap_rgb(r, g, b, self._color_order)
                     if self._active_protocol == "mr_star":
-                        color_pkt, val_pct = protocol.mr_star_color(*out_rgb)
+                        color_pkt, val_pct = protocol.mr_star_color(
+                            *out_rgb,
+                            master_brightness=self._master_brightness,
+                        )
                         await self._write_raw(color_pkt)
                         if self._last_mr_star_br is None or abs(val_pct - self._last_mr_star_br) >= 2:
                             await asyncio.sleep(0.015)
@@ -559,5 +694,7 @@ class BLEController:
                             self._last_mr_star_br = val_pct
                     else:
                         await self._write_raw(protocol.cmd_color(*out_rgb))
-                    self._last_sent_color = rgb
+                    with self._color_lock:
+                        if self._color_epoch == epoch:
+                            self._last_sent_color = item
                     self._last_color_ts = time.monotonic()

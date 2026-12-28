@@ -25,6 +25,29 @@ AUDIO_MODES: dict[str, str] = {
     "club_strobe": "Клубный драйв (Кик + Хай-хэт)",
 }
 
+AUDIO_PALETTES: tuple[str, ...] = ("rainbow", "fire", "cyberpunk", "ocean", "custom")
+
+_PALETTE_STOPS: dict[str, tuple[tuple[float, float, float], ...]] = {
+    "fire": (
+        (255.0, 20.0, 0.0),
+        (255.0, 95.0, 0.0),
+        (255.0, 195.0, 10.0),
+        (255.0, 70.0, 0.0),
+    ),
+    "cyberpunk": (
+        (255.0, 0.0, 130.0),
+        (145.0, 0.0, 255.0),
+        (0.0, 235.0, 255.0),
+        (255.0, 0.0, 130.0),
+    ),
+    "ocean": (
+        (0.0, 70.0, 255.0),
+        (0.0, 205.0, 255.0),
+        (0.0, 255.0, 165.0),
+        (20.0, 100.0, 255.0),
+    ),
+}
+
 _EXCLUDED_EXES = {
     "explorer.exe",
     "textinputhost.exe",
@@ -39,6 +62,32 @@ _EXCLUDED_EXES = {
 
 def has_process_capture() -> bool:
     return proctap is not None
+
+
+def _palette_rgb(
+    palette: str,
+    phase: float,
+    val: float,
+    custom_color: tuple[int, int, int],
+) -> tuple[float, float, float]:
+    """Map palette name + phase [0..1] + value [0..1] to RGB [0..255]."""
+    v = max(0.0, min(1.0, float(val)))
+    if palette == "custom":
+        return (custom_color[0] * v, custom_color[1] * v, custom_color[2] * v)
+    stops = _PALETTE_STOPS.get(palette)
+    if stops is not None:
+        t = (phase % 1.0) * (len(stops) - 1)
+        idx = int(t)
+        frac = t - idx
+        c0 = stops[idx]
+        c1 = stops[min(idx + 1, len(stops) - 1)]
+        return (
+            (c0[0] + (c1[0] - c0[0]) * frac) * v,
+            (c0[1] + (c1[1] - c0[1]) * frac) * v,
+            (c0[2] + (c1[2] - c0[2]) * frac) * v,
+        )
+    r, g, b = colorsys.hsv_to_rgb(phase % 1.0, 1.0, v)
+    return r * 255.0, g * 255.0, b * 255.0
 
 
 def _build_process_map() -> tuple[dict[int, int], dict[int, str]]:
@@ -98,6 +147,38 @@ def _resolve_root_same_exe_pid(pid: int, parents: dict[int, int], names: dict[in
     return cur
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if os.name != "nt" or pid <= 0:
+        return False
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD(0)
+        if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return int(code.value) == STILL_ACTIVE
+        return False
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _find_root_pid_for_exe(target_exe: str) -> int | None:
+    wanted = (target_exe or "").strip().lower()
+    if not wanted or os.name != "nt":
+        return None
+    own_pid = os.getpid()
+    parents, names = _build_process_map()
+    for pid, exe in names.items():
+        if pid != own_pid and exe.lower() == wanted:
+            root = _resolve_root_same_exe_pid(pid, parents, names)
+            if root != own_pid:
+                return root
+    return None
+
+
 def list_audio_windows() -> list[dict]:
     """List visible desktop application windows with their root process PIDs for per-app audio capture."""
     if os.name != "nt":
@@ -131,7 +212,6 @@ def list_audio_windows() -> list[dict]:
         exe = names.get(pid, "")
         exe_lower = exe.lower()
         if exe_lower == "applicationframehost.exe":
-            # UWP / Microsoft Store apps live in a child HWND with the real app PID
             real_pid_box = [0]
 
             def _child_cb(child_hwnd: int, _clparam: int) -> bool:
@@ -228,6 +308,7 @@ class AudioDSP:
     """High-resolution sliding-FFT audio analyzer with spectral-flux beat detection."""
 
     FFT_SIZE = 2048
+    SILENCE_FALLBACK_SEC = 3.5
 
     def __init__(
         self,
@@ -238,6 +319,11 @@ class AudioDSP:
         reactivity: float = 0.65,
         brightness: float = 1.0,
         fixed_brightness: bool = False,
+        noise_gate: float = 0.0015,
+        palette: str = "rainbow",
+        custom_color: tuple[int, int, int] = (255, 80, 0),
+        silence_fallback: bool = False,
+        fallback_color: tuple[int, int, int] = (255, 80, 0),
     ) -> None:
         self.sample_rate = max(8000, int(sample_rate))
         self.chunk = max(256, int(chunk))
@@ -246,6 +332,19 @@ class AudioDSP:
         self.reactivity = max(0.2, min(1.0, float(reactivity)))
         self.brightness = max(0.1, min(1.0, float(brightness)))
         self.fixed_brightness = bool(fixed_brightness)
+        self.noise_gate = max(0.0005, min(0.02, float(noise_gate)))
+        self.palette = palette if palette in AUDIO_PALETTES else "rainbow"
+        self.custom_color = (
+            max(0, min(255, int(custom_color[0]))),
+            max(0, min(255, int(custom_color[1]))),
+            max(0, min(255, int(custom_color[2]))),
+        )
+        self.silence_fallback = bool(silence_fallback)
+        self.fallback_color = (
+            max(0, min(255, int(fallback_color[0]))),
+            max(0, min(255, int(fallback_color[1]))),
+            max(0, min(255, int(fallback_color[2]))),
+        )
 
         self._ring = np.zeros(self.FFT_SIZE, dtype=np.float32)
         self._window = np.hanning(self.FFT_SIZE).astype(np.float32)
@@ -268,6 +367,7 @@ class AudioDSP:
         self._last_beat_ts = -10.0
         self._beat_flash = 0.0
         self._hat_flash = 0.0
+        self._silence_since: float | None = None
 
         # Color state
         self._hue = 0.0
@@ -281,6 +381,11 @@ class AudioDSP:
         reactivity: float | None = None,
         brightness: float | None = None,
         fixed_brightness: bool | None = None,
+        noise_gate: float | None = None,
+        palette: str | None = None,
+        custom_color: tuple[int, int, int] | None = None,
+        silence_fallback: bool | None = None,
+        fallback_color: tuple[int, int, int] | None = None,
     ) -> None:
         if mode is not None and mode in AUDIO_MODES:
             self.mode = mode
@@ -292,6 +397,24 @@ class AudioDSP:
             self.brightness = max(0.1, min(1.0, float(brightness)))
         if fixed_brightness is not None:
             self.fixed_brightness = bool(fixed_brightness)
+        if noise_gate is not None:
+            self.noise_gate = max(0.0005, min(0.02, float(noise_gate)))
+        if palette is not None and palette in AUDIO_PALETTES:
+            self.palette = palette
+        if custom_color is not None and len(custom_color) == 3:
+            self.custom_color = (
+                max(0, min(255, int(custom_color[0]))),
+                max(0, min(255, int(custom_color[1]))),
+                max(0, min(255, int(custom_color[2]))),
+            )
+        if silence_fallback is not None:
+            self.silence_fallback = bool(silence_fallback)
+        if fallback_color is not None and len(fallback_color) == 3:
+            self.fallback_color = (
+                max(0, min(255, int(fallback_color[0]))),
+                max(0, min(255, int(fallback_color[1]))),
+                max(0, min(255, int(fallback_color[2]))),
+            )
 
     @staticmethod
     def _band_rms(mag: np.ndarray, mask: np.ndarray) -> float:
@@ -334,6 +457,7 @@ class AudioDSP:
 
         sens = self.sensitivity
         react = self.reactivity
+        gate = self.noise_gate
 
         kick_norm = kick_e / self._peak_sub
         mid_norm = mid_e / self._peak_mid
@@ -356,8 +480,9 @@ class AudioDSP:
         else:
             thresh = 0.08
 
+        beat_rms_min = max(gate * 1.15, 0.0006)
         if (
-            rms >= 0.0018
+            rms >= beat_rms_min
             and flux > max(thresh, 0.045)
             and kick_norm > 0.35
             and (now - self._last_beat_ts) >= 0.14
@@ -371,7 +496,7 @@ class AudioDSP:
         t_flux = max(0.0, treble_norm - self._prev_treble)
         self._prev_treble = treble_norm
         hat_triggered = (
-            rms >= 0.0018
+            rms >= beat_rms_min
             and t_flux > max(0.12, 0.24 - 0.08 * react)
             and treble_norm > 0.38
         )
@@ -389,38 +514,46 @@ class AudioDSP:
 
         br = self.brightness
         fixed = self.fixed_brightness
+        in_silence_fallback = False
 
         # Silence gate
-        if rms < 0.0015:
+        if rms < gate:
+            if self._silence_since is None:
+                self._silence_since = now
             self._beat_flash *= 0.6
             self._hat_flash *= 0.6
             n_bass = n_mid = n_treble = level = 0.0
-            if fixed:
+            if self.silence_fallback and (now - self._silence_since) >= self.SILENCE_FALLBACK_SEC:
+                in_silence_fallback = True
+                fc = self.fallback_color
+                target = np.array([fc[0] * br, fc[1] * br, fc[2] * br], dtype=np.float32)
+            elif fixed:
                 idle_hue = self._beat_hue if self.mode in ("beat_color", "club_strobe") else self._hue
-                r, g, b = colorsys.hsv_to_rgb(idle_hue, 1.0, br)
-                target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
+                r, g, b = _palette_rgb(self.palette, idle_hue, br, self.custom_color)
+                target = np.array([r, g, b], dtype=np.float32)
             else:
                 target = np.zeros(3, dtype=np.float32)
         else:
+            self._silence_since = None
             gamma = 1.7 + 0.7 * react
             mode = self.mode
 
             if mode == "kick_flash":
                 self._hue = (self._hue + 0.0015 + (0.045 if is_beat else 0.0)) % 1.0
                 val = br if fixed else float(np.clip(max(self._beat_flash, n_bass * 0.65) ** gamma, 0.0, 1.0)) * br
-                r, g, b = colorsys.hsv_to_rgb(self._hue, 1.0, val)
-                target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
+                r, g, b = _palette_rgb(self.palette, self._hue, val, self.custom_color)
+                target = np.array([r, g, b], dtype=np.float32)
 
             elif mode == "beat_color":
                 val = br if fixed else float(np.clip(max(self._beat_flash, 0.18 + n_bass * 0.75) ** (gamma * 0.85), 0.0, 1.0)) * br
-                r, g, b = colorsys.hsv_to_rgb(self._beat_hue, 1.0, val)
-                target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
+                r, g, b = _palette_rgb(self.palette, self._beat_hue, val, self.custom_color)
+                target = np.array([r, g, b], dtype=np.float32)
 
             elif mode == "bass_pulse":
                 self._hue = (self._hue + 0.002 + n_mid * 0.004) % 1.0
                 val = br if fixed else float(np.clip(max(n_bass * 0.92, self._beat_flash * 0.95) ** gamma, 0.0, 1.0)) * br
-                r, g, b = colorsys.hsv_to_rgb(self._hue, 1.0, val)
-                target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
+                r, g, b = _palette_rgb(self.palette, self._hue, val, self.custom_color)
+                target = np.array([r, g, b], dtype=np.float32)
 
             elif mode == "spectrum":
                 rv = (n_bass ** gamma) * 255.0
@@ -433,8 +566,8 @@ class AudioDSP:
                     if peak > 1.0:
                         target = target * ((255.0 * br) / peak)
                     else:
-                        r, g, b = colorsys.hsv_to_rgb(self._hue, 1.0, br)
-                        target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
+                        r, g, b = _palette_rgb(self.palette, self._hue, br, self.custom_color)
+                        target = np.array([r, g, b], dtype=np.float32)
                 else:
                     target = target * br
 
@@ -444,11 +577,13 @@ class AudioDSP:
                     target = np.array([150.0 * val, 235.0 * val, 255.0 * val], dtype=np.float32)
                 else:
                     val = br if fixed else float(np.clip(max(self._beat_flash, n_bass * 0.5) ** (gamma * 1.05), 0.0, 1.0)) * br
-                    r, g, b = colorsys.hsv_to_rgb(self._beat_hue, 1.0, val)
-                    target = np.array([r * 255.0, g * 255.0, b * 255.0], dtype=np.float32)
+                    r, g, b = _palette_rgb(self.palette, self._beat_hue, val, self.custom_color)
+                    target = np.array([r, g, b], dtype=np.float32)
 
         rising = target.max() > self._smooth_rgb.max()
-        if is_beat or (self.mode == "club_strobe" and hat_triggered):
+        if in_silence_fallback:
+            attack_alpha = 0.08
+        elif is_beat or (self.mode == "club_strobe" and hat_triggered):
             attack_alpha = 0.96
         elif rising:
             attack_alpha = 0.85
@@ -456,8 +591,7 @@ class AudioDSP:
             attack_alpha = 0.18 + 0.35 * react
         self._smooth_rgb = self._smooth_rgb * (1.0 - attack_alpha) + target * attack_alpha
 
-        if fixed:
-            # Keep constant brightness even while blending between two opposite hues
+        if fixed and not in_silence_fallback:
             cur_max = float(self._smooth_rgb.max())
             if cur_max > 1.0:
                 self._smooth_rgb = self._smooth_rgb * ((255.0 * br) / cur_max)
@@ -476,36 +610,58 @@ class AudioSyncWorker(threading.Thread):
     """Captures either a single Windows app (WASAPI Process Loopback) or system loopback audio."""
 
     TARGET_FPS = 25.0
+    MAX_READ_ERRORS_BEFORE_REOPEN = 10
 
     def __init__(
         self,
         on_color: Callable[[int, int, int], None],
-        on_level: Callable[[float], None] | None = None,
         on_bands: Callable[[float, float, float, bool], None] | None = None,
         on_error: Callable[[str], None] | None = None,
+        on_stopped: Callable[[], None] | None = None,
         mode: str = "kick_flash",
         sensitivity: float = 1.6,
         reactivity: float = 0.65,
         brightness: float = 1.0,
         fixed_brightness: bool = False,
+        noise_gate: float = 0.0015,
+        palette: str = "rainbow",
+        custom_color: tuple[int, int, int] = (255, 80, 0),
+        silence_fallback: bool = False,
+        fallback_color: tuple[int, int, int] = (255, 80, 0),
         device_index: int | None = None,
         target_pid: int | None = None,
+        target_exe: str = "",
     ) -> None:
         super().__init__(name="AudioSyncWorker", daemon=True)
         self._on_color = on_color
-        self._on_level = on_level
         self._on_bands = on_bands
         self._on_error = on_error
+        self._on_stopped = on_stopped
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
+        self._params_dirty = False
 
         self._mode = mode if mode in AUDIO_MODES else "kick_flash"
         self._sensitivity = max(0.3, min(4.0, float(sensitivity)))
         self._reactivity = max(0.2, min(1.0, float(reactivity)))
         self._brightness = max(0.1, min(1.0, float(brightness)))
         self._fixed_brightness = bool(fixed_brightness)
+        self._noise_gate = max(0.0005, min(0.02, float(noise_gate)))
+        self._palette = palette if palette in AUDIO_PALETTES else "rainbow"
+        self._custom_color = (
+            max(0, min(255, int(custom_color[0]))),
+            max(0, min(255, int(custom_color[1]))),
+            max(0, min(255, int(custom_color[2]))),
+        )
+        self._silence_fallback = bool(silence_fallback)
+        self._fallback_color = (
+            max(0, min(255, int(fallback_color[0]))),
+            max(0, min(255, int(fallback_color[1]))),
+            max(0, min(255, int(fallback_color[2]))),
+        )
         self._device_index = device_index
         self._target_pid = target_pid
+        self._target_exe = (target_exe or "").strip()
 
     def update_settings(
         self,
@@ -514,6 +670,11 @@ class AudioSyncWorker(threading.Thread):
         reactivity: float | None = None,
         brightness: float | None = None,
         fixed_brightness: bool | None = None,
+        noise_gate: float | None = None,
+        palette: str | None = None,
+        custom_color: tuple[int, int, int] | None = None,
+        silence_fallback: bool | None = None,
+        fallback_color: tuple[int, int, int] | None = None,
     ) -> None:
         with self._lock:
             if mode is not None and mode in AUDIO_MODES:
@@ -526,15 +687,79 @@ class AudioSyncWorker(threading.Thread):
                 self._brightness = max(0.1, min(1.0, float(brightness)))
             if fixed_brightness is not None:
                 self._fixed_brightness = bool(fixed_brightness)
+            if noise_gate is not None:
+                self._noise_gate = max(0.0005, min(0.02, float(noise_gate)))
+            if palette is not None and palette in AUDIO_PALETTES:
+                self._palette = palette
+            if custom_color is not None and len(custom_color) == 3:
+                self._custom_color = (
+                    max(0, min(255, int(custom_color[0]))),
+                    max(0, min(255, int(custom_color[1]))),
+                    max(0, min(255, int(custom_color[2]))),
+                )
+            if silence_fallback is not None:
+                self._silence_fallback = bool(silence_fallback)
+            if fallback_color is not None and len(fallback_color) == 3:
+                self._fallback_color = (
+                    max(0, min(255, int(fallback_color[0]))),
+                    max(0, min(255, int(fallback_color[1]))),
+                    max(0, min(255, int(fallback_color[2]))),
+                )
+            self._params_dirty = True
+
+    def _make_dsp(self, sample_rate: int, chunk: int) -> AudioDSP:
+        with self._lock:
+            self._params_dirty = False
+            return AudioDSP(
+                sample_rate=sample_rate,
+                chunk=chunk,
+                mode=self._mode,
+                sensitivity=self._sensitivity,
+                reactivity=self._reactivity,
+                brightness=self._brightness,
+                fixed_brightness=self._fixed_brightness,
+                noise_gate=self._noise_gate,
+                palette=self._palette,
+                custom_color=self._custom_color,
+                silence_fallback=self._silence_fallback,
+                fallback_color=self._fallback_color,
+            )
+
+    def _sync_dsp_if_dirty(self, dsp: AudioDSP) -> None:
+        if not self._params_dirty:
+            return
+        with self._lock:
+            if not self._params_dirty:
+                return
+            dsp.update_params(
+                mode=self._mode,
+                sensitivity=self._sensitivity,
+                reactivity=self._reactivity,
+                brightness=self._brightness,
+                fixed_brightness=self._fixed_brightness,
+                noise_gate=self._noise_gate,
+                palette=self._palette,
+                custom_color=self._custom_color,
+                silence_fallback=self._silence_fallback,
+                fallback_color=self._fallback_color,
+            )
+            self._params_dirty = False
 
     def stop(self) -> None:
         self._stop_event.set()
 
     def run(self) -> None:
-        if self._target_pid is not None:
-            self._run_process_loopback(self._target_pid)
-        else:
-            self._run_device_loopback()
+        try:
+            if self._target_pid is not None:
+                self._run_process_loopback(self._target_pid)
+            else:
+                self._run_device_loopback()
+        finally:
+            if self._on_stopped:
+                try:
+                    self._on_stopped()
+                except Exception:
+                    pass
 
     def _run_process_loopback(self, target_pid: int) -> None:
         if proctap is None:
@@ -543,16 +768,7 @@ class AudioSyncWorker(threading.Thread):
             return
 
         chunk_size = 512
-        with self._lock:
-            dsp = AudioDSP(
-                sample_rate=48000,
-                chunk=chunk_size,
-                mode=self._mode,
-                sensitivity=self._sensitivity,
-                reactivity=self._reactivity,
-                brightness=self._brightness,
-                fixed_brightness=self._fixed_brightness,
-            )
+        dsp = self._make_dsp(sample_rate=48000, chunk=chunk_size)
 
         pcm_lock = threading.Lock()
         pcm_queue: deque[np.ndarray] = deque(maxlen=64)
@@ -562,35 +778,58 @@ class AudioSyncWorker(threading.Thread):
                 return
             arr = np.frombuffer(pcm_bytes, dtype=np.float32)
             if arr.size >= 2:
-                # ProcTap returns 48kHz stereo float32
                 frames = arr.size // 2
                 mono = arr[: frames * 2].reshape(frames, 2).mean(axis=1)
                 with pcm_lock:
                     pcm_queue.append(mono)
 
         capture = None
+        cur_pid = int(target_pid)
         try:
-            capture = proctap.ProcessAudioCapture(pid=int(target_pid), on_data=_on_data)
+            capture = proctap.ProcessAudioCapture(pid=cur_pid, on_data=_on_data)
             capture.start()
 
             min_interval = 1.0 / self.TARGET_FPS
             last_emit_ts = 0.0
             last_audio_ts = time.monotonic()
+            last_pid_check = time.monotonic()
             pending_beat = False
             peak_rgb = (0, 0, 0)
             peak_lum = -1
-            peak_level = 0.0
             peak_bands = (0.0, 0.0, 0.0)
             remainder = np.empty(0, dtype=np.float32)
             silence_chunk = np.zeros(chunk_size, dtype=np.float32)
 
             while not self._stop_event.is_set():
+                now = time.monotonic()
+
+                # Periodically verify target process is alive; re-attach if restarted
+                if self._target_exe and (now - last_pid_check) >= 2.0:
+                    last_pid_check = now
+                    if not _is_pid_alive(cur_pid):
+                        if capture is not None:
+                            try:
+                                capture.stop()
+                            except Exception:
+                                pass
+                            capture = None
+                        new_pid = _find_root_pid_for_exe(self._target_exe)
+                        if new_pid is not None:
+                            try:
+                                capture = proctap.ProcessAudioCapture(pid=new_pid, on_data=_on_data)
+                                capture.start()
+                                cur_pid = new_pid
+                                remainder = np.empty(0, dtype=np.float32)
+                            except Exception:
+                                capture = None
+
                 chunks_batch: list[np.ndarray] = []
                 with pcm_lock:
                     while pcm_queue:
                         chunks_batch.append(pcm_queue.popleft())
 
-                now = time.monotonic()
+                self._sync_dsp_if_dirty(dsp)
+
                 if chunks_batch:
                     last_audio_ts = now
                     merged = np.concatenate([remainder, *chunks_batch]) if remainder.size else np.concatenate(chunks_batch)
@@ -602,15 +841,7 @@ class AudioSyncWorker(threading.Thread):
                     while offset + chunk_size <= total:
                         seg = merged[offset : offset + chunk_size]
                         offset += chunk_size
-                        with self._lock:
-                            dsp.update_params(
-                                mode=self._mode,
-                                sensitivity=self._sensitivity,
-                                reactivity=self._reactivity,
-                                brightness=self._brightness,
-                                fixed_brightness=self._fixed_brightness,
-                            )
-                        rgb, level, bands, is_beat = dsp.process_chunk(seg, now=seg_ts)
+                        rgb, _level, bands, is_beat = dsp.process_chunk(seg, now=seg_ts)
                         seg_ts += chunk_dt
                         lum = max(rgb)
                         if is_beat:
@@ -620,7 +851,6 @@ class AudioSyncWorker(threading.Thread):
                         elif not pending_beat and lum >= peak_lum:
                             peak_rgb = rgb
                             peak_lum = lum
-                        peak_level = max(peak_level, level)
                         peak_bands = (
                             max(peak_bands[0], bands[0]),
                             max(peak_bands[1], bands[1]),
@@ -628,37 +858,24 @@ class AudioSyncWorker(threading.Thread):
                         )
                     remainder = merged[offset:]
                 elif (now - last_audio_ts) > 0.12:
-                    # Feed silence smoothly when target app is paused/quiet
-                    with self._lock:
-                        dsp.update_params(
-                            mode=self._mode,
-                            sensitivity=self._sensitivity,
-                            reactivity=self._reactivity,
-                            brightness=self._brightness,
-                            fixed_brightness=self._fixed_brightness,
-                        )
-                    rgb, level, bands, is_beat = dsp.process_chunk(silence_chunk, now=now)
+                    rgb, _level, bands, _is_beat = dsp.process_chunk(silence_chunk, now=now)
                     peak_rgb = rgb
                     peak_lum = max(rgb)
-                    peak_level = level
                     peak_bands = bands
 
                 if now - last_emit_ts >= min_interval and peak_lum >= 0:
                     last_emit_ts = now
-                    if self._on_level:
-                        self._on_level(peak_level)
                     if self._on_bands:
                         self._on_bands(peak_bands[0], peak_bands[1], peak_bands[2], pending_beat)
                     self._on_color(*peak_rgb)
                     pending_beat = False
                     peak_lum = -1
-                    peak_level = 0.0
                     peak_bands = (0.0, 0.0, 0.0)
 
                 self._stop_event.wait(0.012)
         except Exception as exc:
             if self._on_error:
-                self._on_error(f"Ошибка захвата окна (PID {target_pid}): {exc}")
+                self._on_error(f"Ошибка захвата окна (PID {cur_pid}): {exc}")
         finally:
             if capture is not None:
                 try:
@@ -694,36 +911,55 @@ class AudioSyncWorker(threading.Thread):
                     raise
 
     def _run_device_loopback(self) -> None:
-        p = pyaudio.PyAudio()
+        p: pyaudio.PyAudio | None = pyaudio.PyAudio()
         stream = None
         try:
             stream, sample_rate, channels, chunk = self._open_loopback_stream(p)
-            with self._lock:
-                dsp = AudioDSP(
-                    sample_rate=sample_rate,
-                    chunk=chunk,
-                    mode=self._mode,
-                    sensitivity=self._sensitivity,
-                    reactivity=self._reactivity,
-                    brightness=self._brightness,
-                    fixed_brightness=self._fixed_brightness,
-                )
+            dsp = self._make_dsp(sample_rate=sample_rate, chunk=chunk)
 
             min_interval = 1.0 / self.TARGET_FPS
             last_emit_ts = 0.0
             pending_beat = False
             peak_rgb = (0, 0, 0)
             peak_lum = -1
-            peak_level = 0.0
             peak_bands = (0.0, 0.0, 0.0)
+            read_err_count = 0
 
             while not self._stop_event.is_set():
                 try:
                     raw = stream.read(chunk, exception_on_overflow=False)
+                    read_err_count = 0
                 except Exception:
                     if self._stop_event.is_set():
                         break
-                    time.sleep(0.015)
+                    read_err_count += 1
+                    if read_err_count >= self.MAX_READ_ERRORS_BEFORE_REOPEN:
+                        # Output device likely changed (e.g. headphones plugged/unplugged); reopen WASAPI
+                        read_err_count = 0
+                        try:
+                            stream.stop_stream()
+                            stream.close()
+                        except Exception:
+                            pass
+                        stream = None
+                        try:
+                            p.terminate()
+                        except Exception:
+                            pass
+                        self._stop_event.wait(0.35)
+                        if self._stop_event.is_set():
+                            break
+                        p = pyaudio.PyAudio()
+                        try:
+                            stream, new_sr, channels, new_chunk = self._open_loopback_stream(p)
+                            if new_sr != sample_rate or new_chunk != chunk:
+                                sample_rate, chunk = new_sr, new_chunk
+                                dsp = self._make_dsp(sample_rate=sample_rate, chunk=chunk)
+                        except Exception:
+                            self._stop_event.wait(0.6)
+                            continue
+                    else:
+                        self._stop_event.wait(0.015)
                     continue
 
                 samples = np.frombuffer(raw, dtype=np.float32)
@@ -732,17 +968,10 @@ class AudioSyncWorker(threading.Thread):
                 if len(samples) == 0:
                     continue
 
-                with self._lock:
-                    dsp.update_params(
-                        mode=self._mode,
-                        sensitivity=self._sensitivity,
-                        reactivity=self._reactivity,
-                        brightness=self._brightness,
-                        fixed_brightness=self._fixed_brightness,
-                    )
+                self._sync_dsp_if_dirty(dsp)
 
                 now = time.monotonic()
-                rgb, level, bands, is_beat = dsp.process_chunk(samples, now=now)
+                rgb, _level, bands, is_beat = dsp.process_chunk(samples, now=now)
 
                 lum = max(rgb)
                 if is_beat:
@@ -752,7 +981,6 @@ class AudioSyncWorker(threading.Thread):
                 elif not pending_beat and lum >= peak_lum:
                     peak_rgb = rgb
                     peak_lum = lum
-                peak_level = max(peak_level, level)
                 peak_bands = (
                     max(peak_bands[0], bands[0]),
                     max(peak_bands[1], bands[1]),
@@ -763,15 +991,12 @@ class AudioSyncWorker(threading.Thread):
                     continue
                 last_emit_ts = now
 
-                if self._on_level:
-                    self._on_level(peak_level)
                 if self._on_bands:
                     self._on_bands(peak_bands[0], peak_bands[1], peak_bands[2], pending_beat)
                 self._on_color(*peak_rgb)
 
                 pending_beat = False
                 peak_lum = -1
-                peak_level = 0.0
                 peak_bands = (0.0, 0.0, 0.0)
         except Exception as exc:
             if self._on_error:
@@ -783,4 +1008,8 @@ class AudioSyncWorker(threading.Thread):
                     stream.close()
                 except Exception:
                     pass
-            p.terminate()
+            if p is not None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass

@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import struct
 
 from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
+
+_NAV_ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
+
+
+def clear_icon_cache() -> None:
+    _NAV_ICON_CACHE.clear()
 
 
 def render_app_pixmap(size: int = 64) -> QPixmap:
@@ -76,7 +83,11 @@ def save_app_ico(path: Path) -> None:
 
 
 def make_nav_icon(name: str, color: str = "#a1a1a6", size: int = 16) -> QIcon:
-    """Minimal 1.5px-stroke monochrome vector icons in one consistent set."""
+    """Minimal 1.5px-stroke monochrome vector icons in one consistent set (cached)."""
+    key = (name, color.lower(), int(size))
+    if QGuiApplication.instance() is not None and key in _NAV_ICON_CACHE:
+        return _NAV_ICON_CACHE[key]
+
     scale = 2  # Render at 2x for crisp HiDPI edges
     px = size * scale
     pm = QPixmap(px, px)
@@ -168,6 +179,28 @@ def make_nav_icon(name: str, color: str = "#a1a1a6", size: int = 16) -> QIcon:
         p.drawLine(QPointF(8.0 * u, 3.2 * u), QPointF(8.0 * u, 12.8 * u))
         p.drawLine(QPointF(3.2 * u, 8.0 * u), QPointF(12.8 * u, 8.0 * u))
 
+    elif name in ("star", "star_filled"):
+        path = QPainterPath()
+        cx, cy = 8.0 * u, 8.2 * u
+        outer_r, inner_r = 5.6 * u, 2.5 * u
+        for i in range(10):
+            angle = -math.pi / 2.0 + i * (math.pi / 5.0)
+            rad = outer_r if i % 2 == 0 else inner_r
+            pt = QPointF(cx + rad * math.cos(angle), cy + rad * math.sin(angle))
+            if i == 0:
+                path.moveTo(pt)
+            else:
+                path.lineTo(pt)
+        path.closeSubpath()
+        if name == "star_filled":
+            p.setBrush(QColor(color))
+        p.drawPath(path)
+
     p.end()
     pm.setDevicePixelRatio(scale)
-    return QIcon(pm)
+    icon = QIcon(pm)
+    if QGuiApplication.instance() is not None:
+        if len(_NAV_ICON_CACHE) >= 128:
+            _NAV_ICON_CACHE.clear()
+        _NAV_ICON_CACHE[key] = icon
+    return icon

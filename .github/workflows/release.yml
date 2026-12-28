@@ -64,6 +64,11 @@ jobs:
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           Write-Host "Release tag: $tag (version $v)"
 
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -v
+
       - name: Build EXE, Portable ZIP & Installer
         shell: pwsh
         run: |
@@ -78,3 +83,4 @@ jobs:
           files: |
             release/LotusLampX-Setup-${{ steps.ver.outputs.version }}.exe
             release/LotusLampX-Portable-${{ steps.ver.outputs.version }}.zip
+            release/SHA256SUMS.txt
