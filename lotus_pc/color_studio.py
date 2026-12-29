@@ -107,6 +107,10 @@ class HSVColorPad(QWidget):
         self._val = nv
         self.update()
 
+    def release_cache(self) -> None:
+        self._cache_pixmap = None
+        self._cache_key = None
+
     def _pad_rect(self) -> QRectF:
         return QRectF(1.0, 1.0, max(2.0, self.width() - 2.0), max(2.0, self.height() - 2.0))
 

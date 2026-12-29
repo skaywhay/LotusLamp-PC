@@ -134,6 +134,7 @@ class BLEController:
         self._color_epoch: int = 0
         self._last_color_ts: float = 0.0
         self._color_event: asyncio.Event | None = None
+        self._color_signal_queued: bool = False
 
         self._thread.start()
 
@@ -325,13 +326,17 @@ class BLEController:
 
     def set_color(self, r: int, g: int, b: int, force: bool = False, raw: bool = False) -> None:
         item = (max(0, min(255, int(r))), max(0, min(255, int(g))), max(0, min(255, int(b))), bool(raw))
+        should_signal = False
         with self._color_lock:
             if not force and item == self._last_sent_color and self._pending_color is None:
                 return
             self._pending_color = item
             if force:
                 self._last_sent_color = None
-        if self._color_event is not None:
+            if not self._color_signal_queued and self._color_event is not None:
+                self._color_signal_queued = True
+                should_signal = True
+        if should_signal and self._color_event is not None:
             self._loop.call_soon_threadsafe(self._color_event.set)
 
     def shutdown(self) -> None:
@@ -650,6 +655,8 @@ class BLEController:
                 continue
             await self._color_event.wait()
             self._color_event.clear()
+            with self._color_lock:
+                self._color_signal_queued = False
 
             while not self._shutting_down:
                 with self._color_lock:

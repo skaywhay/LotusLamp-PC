@@ -4,18 +4,12 @@ from collections import deque
 import colorsys
 import ctypes
 from ctypes import wintypes
+import importlib.util
+import math
 import os
 import threading
 import time
-from typing import Callable
-
-import numpy as np
-import pyaudiowpatch as pyaudio
-
-try:
-    import proctap
-except Exception:
-    proctap = None  # type: ignore[assignment]
+from typing import Any, Callable
 
 AUDIO_MODES: dict[str, str] = {
     "kick_flash": "Ударный бит (Рекомендуется)",
@@ -59,9 +53,40 @@ _EXCLUDED_EXES = {
     "nvidia overlay.exe",
 }
 
+_PROCTAP_CACHE: Any = False  # False = unchecked, None = unavailable, module = loaded
+
+
+def _get_np():
+    import numpy as np
+
+    return np
+
+
+def _get_pyaudio():
+    import pyaudiowpatch as pyaudio
+
+    return pyaudio
+
+
+def _get_proctap():
+    global _PROCTAP_CACHE
+    if _PROCTAP_CACHE is False:
+        try:
+            import proctap as _mod
+
+            _PROCTAP_CACHE = _mod
+        except Exception:
+            _PROCTAP_CACHE = None
+    return _PROCTAP_CACHE
+
 
 def has_process_capture() -> bool:
-    return proctap is not None
+    if _PROCTAP_CACHE is not False:
+        return _PROCTAP_CACHE is not None
+    try:
+        return importlib.util.find_spec("proctap") is not None
+    except Exception:
+        return False
 
 
 def _palette_rgb(
@@ -130,7 +155,6 @@ def _build_process_map() -> tuple[dict[int, int], dict[int, str]]:
 
 
 def _resolve_root_same_exe_pid(pid: int, parents: dict[int, int], names: dict[int, str]) -> int:
-    """Walk up parent PIDs while executable name matches (captures Chrome/Electron audio child tree)."""
     target_exe = (names.get(pid) or "").lower()
     if not target_exe:
         return pid
@@ -267,6 +291,7 @@ def list_audio_windows() -> list[dict]:
 
 
 def get_default_loopback_name() -> str | None:
+    pyaudio = _get_pyaudio()
     p = pyaudio.PyAudio()
     try:
         dev = p.get_default_wasapi_loopback()
@@ -280,6 +305,7 @@ def get_default_loopback_name() -> str | None:
 def list_loopback_devices() -> list[dict]:
     """Return all available Windows WASAPI loopback output devices."""
     devices: list[dict] = []
+    pyaudio = _get_pyaudio()
     p = pyaudio.PyAudio()
     try:
         default_idx = -1
@@ -304,16 +330,26 @@ def list_loopback_devices() -> list[dict]:
     return devices
 
 
+def _freq_slice(freqs: Any, lo: float, hi: float, inclusive_hi: bool = False) -> slice:
+    np = _get_np()
+    mask = (freqs >= lo) & ((freqs <= hi) if inclusive_hi else (freqs < hi))
+    idx = np.flatnonzero(mask)
+    if idx.size == 0:
+        return slice(0, 0)
+    return slice(int(idx[0]), int(idx[-1]) + 1)
+
+
 class AudioDSP:
-    """High-resolution sliding-FFT audio analyzer with spectral-flux beat detection."""
+    """Fast sliding-FFT audio analyzer with slice views, preallocated buffers, and silence FFT skip."""
 
     FFT_SIZE = 2048
     SILENCE_FALLBACK_SEC = 3.5
+    FLUX_HIST_LEN = 30
 
     def __init__(
         self,
         sample_rate: int = 48000,
-        chunk: int = 512,
+        chunk: int = 1024,
         mode: str = "kick_flash",
         sensitivity: float = 1.6,
         reactivity: float = 0.65,
@@ -325,6 +361,8 @@ class AudioDSP:
         silence_fallback: bool = False,
         fallback_color: tuple[int, int, int] = (255, 80, 0),
     ) -> None:
+        np = _get_np()
+        self._np = np
         self.sample_rate = max(8000, int(sample_rate))
         self.chunk = max(256, int(chunk))
         self.mode = mode if mode in AUDIO_MODES else "kick_flash"
@@ -348,26 +386,31 @@ class AudioDSP:
 
         self._ring = np.zeros(self.FFT_SIZE, dtype=np.float32)
         self._window = np.hanning(self.FFT_SIZE).astype(np.float32)
-        freqs = np.fft.rfftfreq(self.FFT_SIZE, d=1.0 / self.sample_rate)
+        self._win_buf = np.empty(self.FFT_SIZE, dtype=np.float32)
+        self._inv_fft_scale = 1.0 / (self.FFT_SIZE * 0.25)
 
-        self._sub_mask = (freqs >= 30.0) & (freqs < 115.0)
-        self._bass_mask = (freqs >= 115.0) & (freqs < 300.0)
-        self._mid_mask = (freqs >= 300.0) & (freqs < 2200.0)
-        self._treble_mask = (freqs >= 2200.0) & (freqs <= 12000.0)
+        freqs = np.fft.rfftfreq(self.FFT_SIZE, d=1.0 / self.sample_rate)
+        self._sub_slice = _freq_slice(freqs, 30.0, 115.0)
+        self._bass_slice = _freq_slice(freqs, 115.0, 300.0)
+        self._mid_slice = _freq_slice(freqs, 300.0, 2200.0)
+        self._treble_slice = _freq_slice(freqs, 2200.0, 12000.0, inclusive_hi=True)
 
         # Per-band AGC peaks
         self._peak_sub = 0.005
         self._peak_mid = 0.004
         self._peak_treble = 0.003
 
-        # Beat detector state
+        # Beat detector state (fixed circular NumPy buffer -> zero per-chunk allocation)
         self._prev_sub = 0.0
         self._prev_treble = 0.0
-        self._flux_hist: deque[float] = deque(maxlen=30)
+        self._flux_buf = np.zeros(self.FLUX_HIST_LEN, dtype=np.float32)
+        self._flux_idx = 0
+        self._flux_count = 0
         self._last_beat_ts = -10.0
         self._beat_flash = 0.0
         self._hat_flash = 0.0
         self._silence_since: float | None = None
+        self._was_silent = True
 
         # Color state
         self._hue = 0.0
@@ -417,170 +460,25 @@ class AudioDSP:
             )
 
     @staticmethod
-    def _band_rms(mag: np.ndarray, mask: np.ndarray) -> float:
-        if not mask.any():
+    def _band_rms(mag: Any, sl: slice, np_mod: Any) -> float:
+        vals = mag[sl]
+        n = vals.size
+        if n == 0:
             return 0.0
-        vals = mag[mask]
-        return float(np.sqrt(np.mean(vals * vals)))
+        return math.sqrt(float(np_mod.dot(vals, vals)) / n)
 
-    def process_chunk(
+    def _finish_output(
         self,
-        samples: np.ndarray,
-        now: float | None = None,
-    ) -> tuple[tuple[int, int, int], float, tuple[float, float, float], bool]:
-        """Process one mono float32 chunk; returns ((r, g, b), level, (bass, mid, treble), is_beat)."""
-        if now is None:
-            now = time.monotonic()
-
-        n = len(samples)
-        if n >= self.FFT_SIZE:
-            self._ring[:] = samples[-self.FFT_SIZE:]
-        elif n > 0:
-            self._ring[:-n] = self._ring[n:]
-            self._ring[-n:] = samples
-
-        rms = float(np.sqrt(np.mean(samples * samples))) if n > 0 else 0.0
-        mag = np.abs(np.fft.rfft(self._ring * self._window)) / (self.FFT_SIZE * 0.25)
-
-        sub_e = self._band_rms(mag, self._sub_mask)
-        bass_e = self._band_rms(mag, self._bass_mask)
-        mid_e = self._band_rms(mag, self._mid_mask)
-        treble_e = self._band_rms(mag, self._treble_mask)
-
-        kick_e = sub_e * 0.8 + bass_e * 0.2
-
-        # Per-band adaptive AGC (fast attack, gentle release)
-        decay_agc = 0.988 ** (self.chunk / 512.0)
-        self._peak_sub = max(0.002, self._peak_sub * decay_agc, kick_e)
-        self._peak_mid = max(0.0018, self._peak_mid * decay_agc, mid_e)
-        self._peak_treble = max(0.0015, self._peak_treble * decay_agc, treble_e)
-
-        sens = self.sensitivity
-        react = self.reactivity
-        gate = self.noise_gate
-
-        kick_norm = kick_e / self._peak_sub
-        mid_norm = mid_e / self._peak_mid
-        treble_norm = treble_e / self._peak_treble
-
-        n_bass = float(np.clip(kick_norm * sens * 0.72, 0.0, 1.0))
-        n_mid = float(np.clip(mid_norm * sens * 0.72, 0.0, 1.0))
-        n_treble = float(np.clip(treble_norm * sens * 0.72, 0.0, 1.0))
-
-        # Spectral flux onset detector on AGC-normalized sub-bass/kick
-        flux = max(0.0, kick_norm - self._prev_sub)
-        self._prev_sub = kick_norm
-        self._flux_hist.append(flux)
-
-        is_beat = False
-        sens_factor = max(0.55, min(1.35, 1.45 - 0.30 * sens))
-        if len(self._flux_hist) >= 6:
-            arr = np.fromiter(self._flux_hist, dtype=np.float32)
-            thresh = float(arr.mean() + (1.45 - 0.35 * react) * sens_factor * arr.std())
-        else:
-            thresh = 0.08
-
-        beat_rms_min = max(gate * 1.15, 0.0006)
-        if (
-            rms >= beat_rms_min
-            and flux > max(thresh, 0.045)
-            and kick_norm > 0.35
-            and (now - self._last_beat_ts) >= 0.14
-        ):
-            is_beat = True
-            self._last_beat_ts = now
-            self._beat_flash = 1.0
-            self._beat_hue = (self._beat_hue + 0.31) % 1.0
-
-        # Hi-hat / snare transient for club_strobe
-        t_flux = max(0.0, treble_norm - self._prev_treble)
-        self._prev_treble = treble_norm
-        hat_triggered = (
-            rms >= beat_rms_min
-            and t_flux > max(0.12, 0.24 - 0.08 * react)
-            and treble_norm > 0.38
-        )
-        if hat_triggered:
-            self._hat_flash = 1.0
-
-        step_scale = self.chunk / 512.0
-        if not is_beat:
-            flash_decay = (0.93 - 0.15 * react) ** step_scale
-            self._beat_flash *= flash_decay
-        if not hat_triggered:
-            self._hat_flash *= (0.86 - 0.12 * react) ** step_scale
-
-        level = float(np.clip(max(n_bass, n_mid * 0.85, n_treble * 0.75), 0.0, 1.0))
-
-        br = self.brightness
-        fixed = self.fixed_brightness
-        in_silence_fallback = False
-
-        # Silence gate
-        if rms < gate:
-            if self._silence_since is None:
-                self._silence_since = now
-            self._beat_flash *= 0.6
-            self._hat_flash *= 0.6
-            n_bass = n_mid = n_treble = level = 0.0
-            if self.silence_fallback and (now - self._silence_since) >= self.SILENCE_FALLBACK_SEC:
-                in_silence_fallback = True
-                fc = self.fallback_color
-                target = np.array([fc[0] * br, fc[1] * br, fc[2] * br], dtype=np.float32)
-            elif fixed:
-                idle_hue = self._beat_hue if self.mode in ("beat_color", "club_strobe") else self._hue
-                r, g, b = _palette_rgb(self.palette, idle_hue, br, self.custom_color)
-                target = np.array([r, g, b], dtype=np.float32)
-            else:
-                target = np.zeros(3, dtype=np.float32)
-        else:
-            self._silence_since = None
-            gamma = 1.7 + 0.7 * react
-            mode = self.mode
-
-            if mode == "kick_flash":
-                self._hue = (self._hue + 0.0015 + (0.045 if is_beat else 0.0)) % 1.0
-                val = br if fixed else float(np.clip(max(self._beat_flash, n_bass * 0.65) ** gamma, 0.0, 1.0)) * br
-                r, g, b = _palette_rgb(self.palette, self._hue, val, self.custom_color)
-                target = np.array([r, g, b], dtype=np.float32)
-
-            elif mode == "beat_color":
-                val = br if fixed else float(np.clip(max(self._beat_flash, 0.18 + n_bass * 0.75) ** (gamma * 0.85), 0.0, 1.0)) * br
-                r, g, b = _palette_rgb(self.palette, self._beat_hue, val, self.custom_color)
-                target = np.array([r, g, b], dtype=np.float32)
-
-            elif mode == "bass_pulse":
-                self._hue = (self._hue + 0.002 + n_mid * 0.004) % 1.0
-                val = br if fixed else float(np.clip(max(n_bass * 0.92, self._beat_flash * 0.95) ** gamma, 0.0, 1.0)) * br
-                r, g, b = _palette_rgb(self.palette, self._hue, val, self.custom_color)
-                target = np.array([r, g, b], dtype=np.float32)
-
-            elif mode == "spectrum":
-                rv = (n_bass ** gamma) * 255.0
-                gv = (n_mid ** gamma) * 255.0
-                bv = (n_treble ** gamma) * 255.0
-                floor_w = min(rv, gv, bv) * 0.55
-                target = np.array([rv - floor_w, gv - floor_w, bv - floor_w], dtype=np.float32)
-                if fixed:
-                    peak = float(target.max())
-                    if peak > 1.0:
-                        target = target * ((255.0 * br) / peak)
-                    else:
-                        r, g, b = _palette_rgb(self.palette, self._hue, br, self.custom_color)
-                        target = np.array([r, g, b], dtype=np.float32)
-                else:
-                    target = target * br
-
-            else:  # club_strobe
-                if self._hat_flash > 0.65 and self._beat_flash < 0.45:
-                    val = br if fixed else float(np.clip(self._hat_flash ** 1.6, 0.0, 1.0)) * br
-                    target = np.array([150.0 * val, 235.0 * val, 255.0 * val], dtype=np.float32)
-                else:
-                    val = br if fixed else float(np.clip(max(self._beat_flash, n_bass * 0.5) ** (gamma * 1.05), 0.0, 1.0)) * br
-                    r, g, b = _palette_rgb(self.palette, self._beat_hue, val, self.custom_color)
-                    target = np.array([r, g, b], dtype=np.float32)
-
-        rising = target.max() > self._smooth_rgb.max()
+        target: Any,
+        is_beat: bool,
+        hat_triggered: bool,
+        in_silence_fallback: bool,
+        br: float,
+        react: float,
+        fixed: bool,
+    ) -> tuple[int, int, int]:
+        np = self._np
+        rising = float(target.max()) > float(self._smooth_rgb.max())
         if in_silence_fallback:
             attack_alpha = 0.08
         elif is_beat or (self.mode == "club_strobe" and hat_triggered):
@@ -598,11 +496,192 @@ class AudioDSP:
             else:
                 self._smooth_rgb = target.copy()
 
-        rgb_out = (
-            int(np.clip(self._smooth_rgb[0], 0, 255)),
-            int(np.clip(self._smooth_rgb[1], 0, 255)),
-            int(np.clip(self._smooth_rgb[2], 0, 255)),
+        r = int(min(255, max(0, self._smooth_rgb[0])))
+        g = int(min(255, max(0, self._smooth_rgb[1])))
+        b = int(min(255, max(0, self._smooth_rgb[2])))
+        return r, g, b
+
+    def process_chunk(
+        self,
+        samples: Any,
+        now: float | None = None,
+    ) -> tuple[tuple[int, int, int], float, tuple[float, float, float], bool]:
+        """Process one mono float32 chunk; returns ((r, g, b), level, (bass, mid, treble), is_beat)."""
+        np = self._np
+        if now is None:
+            now = time.monotonic()
+
+        n = len(samples)
+        rms = math.sqrt(float(np.dot(samples, samples)) / n) if n > 0 else 0.0
+        gate = self.noise_gate
+        br = self.brightness
+        react = self.reactivity
+        fixed = self.fixed_brightness
+
+        # Fast path: skip FFT completely during silence
+        if rms < gate:
+            if not self._was_silent:
+                self._ring.fill(0.0)
+                self._was_silent = True
+            if self._silence_since is None:
+                self._silence_since = now
+
+            # Maintain flux history with zeros so the very first kick after silence triggers sharply
+            self._prev_sub = 0.0
+            self._prev_treble = 0.0
+            self._flux_buf[self._flux_idx] = 0.0
+            self._flux_idx = (self._flux_idx + 1) % self.FLUX_HIST_LEN
+            if self._flux_count < self.FLUX_HIST_LEN:
+                self._flux_count += 1
+
+            self._beat_flash *= 0.6
+            self._hat_flash *= 0.6
+            decay_agc = 0.988 ** (self.chunk / 512.0)
+            self._peak_sub = max(0.002, self._peak_sub * decay_agc)
+            self._peak_mid = max(0.0018, self._peak_mid * decay_agc)
+            self._peak_treble = max(0.0015, self._peak_treble * decay_agc)
+
+            in_silence_fallback = False
+            if self.silence_fallback and (now - self._silence_since) >= self.SILENCE_FALLBACK_SEC:
+                in_silence_fallback = True
+                fc = self.fallback_color
+                target = np.array([fc[0] * br, fc[1] * br, fc[2] * br], dtype=np.float32)
+            elif fixed:
+                idle_hue = self._beat_hue if self.mode in ("beat_color", "club_strobe") else self._hue
+                r, g, b = _palette_rgb(self.palette, idle_hue, br, self.custom_color)
+                target = np.array([r, g, b], dtype=np.float32)
+            else:
+                target = np.zeros(3, dtype=np.float32)
+
+            rgb_out = self._finish_output(target, False, False, in_silence_fallback, br, react, fixed)
+            return rgb_out, 0.0, (0.0, 0.0, 0.0), False
+
+        # Active signal path
+        self._was_silent = False
+        self._silence_since = None
+
+        if n >= self.FFT_SIZE:
+            self._ring[:] = samples[-self.FFT_SIZE:]
+        elif n > 0:
+            self._ring[:-n] = self._ring[n:]
+            self._ring[-n:] = samples
+
+        np.multiply(self._ring, self._window, out=self._win_buf)
+        mag = np.abs(np.fft.rfft(self._win_buf)) * self._inv_fft_scale
+
+        sub_e = self._band_rms(mag, self._sub_slice, np)
+        bass_e = self._band_rms(mag, self._bass_slice, np)
+        mid_e = self._band_rms(mag, self._mid_slice, np)
+        treble_e = self._band_rms(mag, self._treble_slice, np)
+
+        kick_e = sub_e * 0.8 + bass_e * 0.2
+
+        decay_agc = 0.988 ** (self.chunk / 512.0)
+        self._peak_sub = max(0.002, self._peak_sub * decay_agc, kick_e)
+        self._peak_mid = max(0.0018, self._peak_mid * decay_agc, mid_e)
+        self._peak_treble = max(0.0015, self._peak_treble * decay_agc, treble_e)
+
+        sens = self.sensitivity
+
+        kick_norm = kick_e / self._peak_sub
+        mid_norm = mid_e / self._peak_mid
+        treble_norm = treble_e / self._peak_treble
+
+        n_bass = min(1.0, max(0.0, kick_norm * sens * 0.72))
+        n_mid = min(1.0, max(0.0, mid_norm * sens * 0.72))
+        n_treble = min(1.0, max(0.0, treble_norm * sens * 0.72))
+
+        flux = max(0.0, kick_norm - self._prev_sub)
+        self._prev_sub = kick_norm
+        self._flux_buf[self._flux_idx] = flux
+        self._flux_idx = (self._flux_idx + 1) % self.FLUX_HIST_LEN
+        if self._flux_count < self.FLUX_HIST_LEN:
+            self._flux_count += 1
+
+        is_beat = False
+        sens_factor = max(0.55, min(1.35, 1.45 - 0.30 * sens))
+        if self._flux_count >= 6:
+            arr = self._flux_buf[: self._flux_count]
+            thresh = float(arr.mean() + (1.45 - 0.35 * react) * sens_factor * arr.std())
+        else:
+            thresh = 0.08
+
+        beat_rms_min = max(gate * 1.15, 0.0006)
+        if (
+            rms >= beat_rms_min
+            and flux > max(thresh, 0.045)
+            and kick_norm > 0.35
+            and (now - self._last_beat_ts) >= 0.14
+        ):
+            is_beat = True
+            self._last_beat_ts = now
+            self._beat_flash = 1.0
+            self._beat_hue = (self._beat_hue + 0.31) % 1.0
+
+        t_flux = max(0.0, treble_norm - self._prev_treble)
+        self._prev_treble = treble_norm
+        hat_triggered = (
+            rms >= beat_rms_min
+            and t_flux > max(0.12, 0.24 - 0.08 * react)
+            and treble_norm > 0.38
         )
+        if hat_triggered:
+            self._hat_flash = 1.0
+
+        step_scale = self.chunk / 512.0
+        if not is_beat:
+            self._beat_flash *= (0.93 - 0.15 * react) ** step_scale
+        if not hat_triggered:
+            self._hat_flash *= (0.86 - 0.12 * react) ** step_scale
+
+        level = min(1.0, max(0.0, max(n_bass, n_mid * 0.85, n_treble * 0.75)))
+
+        gamma = 1.7 + 0.7 * react
+        mode = self.mode
+
+        if mode == "kick_flash":
+            self._hue = (self._hue + 0.0015 + (0.045 if is_beat else 0.0)) % 1.0
+            val = br if fixed else min(1.0, max(0.0, max(self._beat_flash, n_bass * 0.65) ** gamma)) * br
+            r, g, b = _palette_rgb(self.palette, self._hue, val, self.custom_color)
+            target = np.array([r, g, b], dtype=np.float32)
+
+        elif mode == "beat_color":
+            val = br if fixed else min(1.0, max(0.0, max(self._beat_flash, 0.18 + n_bass * 0.75) ** (gamma * 0.85))) * br
+            r, g, b = _palette_rgb(self.palette, self._beat_hue, val, self.custom_color)
+            target = np.array([r, g, b], dtype=np.float32)
+
+        elif mode == "bass_pulse":
+            self._hue = (self._hue + 0.002 + n_mid * 0.004) % 1.0
+            val = br if fixed else min(1.0, max(0.0, max(n_bass * 0.92, self._beat_flash * 0.95) ** gamma)) * br
+            r, g, b = _palette_rgb(self.palette, self._hue, val, self.custom_color)
+            target = np.array([r, g, b], dtype=np.float32)
+
+        elif mode == "spectrum":
+            rv = (n_bass ** gamma) * 255.0
+            gv = (n_mid ** gamma) * 255.0
+            bv = (n_treble ** gamma) * 255.0
+            floor_w = min(rv, gv, bv) * 0.55
+            target = np.array([rv - floor_w, gv - floor_w, bv - floor_w], dtype=np.float32)
+            if fixed:
+                peak = float(target.max())
+                if peak > 1.0:
+                    target = target * ((255.0 * br) / peak)
+                else:
+                    r, g, b = _palette_rgb(self.palette, self._hue, br, self.custom_color)
+                    target = np.array([r, g, b], dtype=np.float32)
+            else:
+                target = target * br
+
+        else:  # club_strobe
+            if self._hat_flash > 0.65 and self._beat_flash < 0.45:
+                val = br if fixed else min(1.0, max(0.0, self._hat_flash ** 1.6)) * br
+                target = np.array([150.0 * val, 235.0 * val, 255.0 * val], dtype=np.float32)
+            else:
+                val = br if fixed else min(1.0, max(0.0, max(self._beat_flash, n_bass * 0.5) ** (gamma * 1.05))) * br
+                r, g, b = _palette_rgb(self.palette, self._beat_hue, val, self.custom_color)
+                target = np.array([r, g, b], dtype=np.float32)
+
+        rgb_out = self._finish_output(target, is_beat, hat_triggered, False, br, react, fixed)
         return rgb_out, level, (n_bass, n_mid, n_treble), is_beat
 
 
@@ -762,16 +841,18 @@ class AudioSyncWorker(threading.Thread):
                     pass
 
     def _run_process_loopback(self, target_pid: int) -> None:
+        proctap = _get_proctap()
         if proctap is None:
             if self._on_error:
                 self._on_error("Модуль захвата окна (proc-tap) не установлен.")
             return
 
-        chunk_size = 512
+        np = _get_np()
+        chunk_size = 1024
         dsp = self._make_dsp(sample_rate=48000, chunk=chunk_size)
 
         pcm_lock = threading.Lock()
-        pcm_queue: deque[np.ndarray] = deque(maxlen=64)
+        pcm_queue: deque[Any] = deque(maxlen=48)
 
         def _on_data(pcm_bytes: bytes, _num_frames: int) -> None:
             if self._stop_event.is_set() or not pcm_bytes:
@@ -803,7 +884,6 @@ class AudioSyncWorker(threading.Thread):
             while not self._stop_event.is_set():
                 now = time.monotonic()
 
-                # Periodically verify target process is alive; re-attach if restarted
                 if self._target_exe and (now - last_pid_check) >= 2.0:
                     last_pid_check = now
                     if not _is_pid_alive(cur_pid):
@@ -823,7 +903,7 @@ class AudioSyncWorker(threading.Thread):
                             except Exception:
                                 capture = None
 
-                chunks_batch: list[np.ndarray] = []
+                chunks_batch: list[Any] = []
                 with pcm_lock:
                     while pcm_queue:
                         chunks_batch.append(pcm_queue.popleft())
@@ -832,7 +912,13 @@ class AudioSyncWorker(threading.Thread):
 
                 if chunks_batch:
                     last_audio_ts = now
-                    merged = np.concatenate([remainder, *chunks_batch]) if remainder.size else np.concatenate(chunks_batch)
+                    if len(chunks_batch) == 1 and remainder.size == 0:
+                        merged = chunks_batch[0]
+                    elif remainder.size:
+                        merged = np.concatenate([remainder, *chunks_batch])
+                    else:
+                        merged = np.concatenate(chunks_batch)
+
                     offset = 0
                     total = merged.size
                     n_chunks = total // chunk_size
@@ -872,7 +958,8 @@ class AudioSyncWorker(threading.Thread):
                     peak_lum = -1
                     peak_bands = (0.0, 0.0, 0.0)
 
-                self._stop_event.wait(0.012)
+                wait_s = 0.08 if (now - last_audio_ts) > 0.5 else 0.025
+                self._stop_event.wait(wait_s)
         except Exception as exc:
             if self._on_error:
                 self._on_error(f"Ошибка захвата окна (PID {cur_pid}): {exc}")
@@ -883,7 +970,8 @@ class AudioSyncWorker(threading.Thread):
                 except Exception:
                     pass
 
-    def _open_loopback_stream(self, p: pyaudio.PyAudio):
+    def _open_loopback_stream(self, p: Any):
+        pyaudio = _get_pyaudio()
         if self._device_index is not None:
             try:
                 loopback = p.get_device_info_by_index(int(self._device_index))
@@ -895,7 +983,8 @@ class AudioSyncWorker(threading.Thread):
         sample_rate = int(loopback["defaultSampleRate"])
         channels = max(1, int(loopback["maxInputChannels"]))
 
-        for chunk in (512, 1024):
+        # Prefer 1024-sample buffers (half the wakeups & FFT calls vs 512, still ~47 Hz at 48 kHz)
+        for chunk in (1024, 512):
             try:
                 stream = p.open(
                     format=pyaudio.paFloat32,
@@ -907,11 +996,13 @@ class AudioSyncWorker(threading.Thread):
                 )
                 return stream, sample_rate, channels, chunk
             except Exception:
-                if chunk == 1024:
+                if chunk == 512:
                     raise
 
     def _run_device_loopback(self) -> None:
-        p: pyaudio.PyAudio | None = pyaudio.PyAudio()
+        np = _get_np()
+        pyaudio = _get_pyaudio()
+        p: Any = pyaudio.PyAudio()
         stream = None
         try:
             stream, sample_rate, channels, chunk = self._open_loopback_stream(p)
@@ -934,7 +1025,6 @@ class AudioSyncWorker(threading.Thread):
                         break
                     read_err_count += 1
                     if read_err_count >= self.MAX_READ_ERRORS_BEFORE_REOPEN:
-                        # Output device likely changed (e.g. headphones plugged/unplugged); reopen WASAPI
                         read_err_count = 0
                         try:
                             stream.stop_stream()

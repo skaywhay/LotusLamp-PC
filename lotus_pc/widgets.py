@@ -195,24 +195,33 @@ class LedBarCanvas(QWidget):
         self._anim_active = False
         self._anim_phase = 0.0
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(50)
+        self._anim_timer.setInterval(66)  # ~15 FPS gentle indicator wave
         self._anim_timer.timeout.connect(self._on_anim_tick)
         self.setFixedHeight(24)
 
     def set_state(self, rgb: tuple[int, int, int], brightness: int, power_on: bool) -> None:
+        br = max(0, min(100, int(brightness)))
+        po = bool(power_on)
+        if self._rgb == rgb and self._brightness == br and self._power_on == po:
+            return
         self._rgb = rgb
-        self._brightness = max(0, min(100, int(brightness)))
-        self._power_on = power_on
+        self._brightness = br
+        self._power_on = po
         self._sync_anim_timer()
         self.update()
 
     def set_effect_animation(self, active: bool) -> None:
-        self._anim_active = bool(active)
+        act = bool(active)
+        if self._anim_active == act:
+            return
+        self._anim_active = act
         self._sync_anim_timer()
         self.update()
 
     def _sync_anim_timer(self) -> None:
-        should_run = self._anim_active and self._power_on and self._brightness > 0 and self.isVisible()
+        win = self.window()
+        minimized = bool(win is not None and win.isMinimized())
+        should_run = self._anim_active and self._power_on and self._brightness > 0 and self.isVisible() and not minimized
         if should_run and not self._anim_timer.isActive():
             self._anim_timer.start()
         elif not should_run and self._anim_timer.isActive():

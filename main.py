@@ -7,6 +7,12 @@ from pathlib import Path
 import sys
 import traceback
 
+# Cap BLAS/OpenMP worker thread pools before numpy is ever imported
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 MAX_CRASH_LOG_BYTES = 200_000
 
 

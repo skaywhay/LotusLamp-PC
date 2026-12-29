@@ -39,18 +39,15 @@ def build_ambilight_page(win: MainWindow) -> QWidget:
     win._bind_tooltip(refresh_mon_btn, "refresh_monitors_tip")
     refresh_mon_btn.setIcon(make_nav_icon("refresh", "#a1a1a6", 16))
     refresh_mon_btn.setIconSize(QSize(16, 16))
-    refresh_mon_btn.clicked.connect(lambda _=False: win._populate_monitors(preserve_selection=True))
+    refresh_mon_btn.clicked.connect(lambda _=False: win._populate_monitors(preserve_selection=True, force=True))
     mon_row.addWidget(mon_lbl)
     mon_row.addWidget(win.monitor_combo, 1)
     mon_row.addWidget(refresh_mon_btn)
     ctrl_lay.addLayout(mon_row)
 
-    win._populate_monitors(preserve_selection=False)
+    # Defer mss monitor enumeration until Screen tab is opened or capture starts
     saved_mon = int(amb_cfg.get("monitor", 1))
-    for i in range(win.monitor_combo.count()):
-        if win.monitor_combo.itemData(i) == saved_mon:
-            win.monitor_combo.setCurrentIndex(i)
-            break
+    win.monitor_combo.addItem(win._t("monitor_fallback") if saved_mon == 1 else f"Monitor {saved_mon}", saved_mon)
     win.monitor_combo.currentIndexChanged.connect(win._on_ambilight_params_changed)
 
     zone_row = QHBoxLayout()

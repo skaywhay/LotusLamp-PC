@@ -5,6 +5,7 @@ import colorsys
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
+import gc
 import os
 import platform
 import re
@@ -163,6 +164,9 @@ class MainWindow(QMainWindow):
         self._ambilight_worker: AmbilightWorker | None = None
         self._audio_worker: AudioSyncWorker | None = None
         self._cached_loopback_devices: list[dict] = []
+        self._monitors_loaded = False
+        self._audio_devices_loaded = False
+        self._last_led_bar_state: tuple[tuple[int, int, int], int, bool, str] | None = None
         self._diag_events: deque[str] = deque(maxlen=20)
 
         self._nav_buttons: list[tuple[QPushButton, str, str]] = []
@@ -178,6 +182,12 @@ class MainWindow(QMainWindow):
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(400)
         self._save_timer.timeout.connect(self._flush_config)
+
+        # Idle tray memory trim timer (1.5 s after hiding to tray)
+        self._trim_timer = QTimer(self)
+        self._trim_timer.setSingleShot(True)
+        self._trim_timer.setInterval(1500)
+        self._trim_timer.timeout.connect(self._trim_memory)
 
         # Software effects & sleep timer controllers
         self._sw_engine = SoftwareEffectsEngine(self)
@@ -243,6 +253,8 @@ class MainWindow(QMainWindow):
         if not hk_ok:
             self.hotkeys_warn_label.show()
             self._append_diag("WARN", "Global hotkeys failed to register")
+        else:
+            self._append_diag("INFO", f"Global hotkeys backend: {self.hotkeys.backend_name}")
 
         if auto_connect and self.cfg.get("auto_connect") and self.cfg.get("device_address"):
             self.ble.connect(self.cfg["device_address"], self.cfg.get("device_name", ""))
@@ -595,14 +607,42 @@ class MainWindow(QMainWindow):
         self.power_btn.style().unpolish(self.power_btn)
         self.power_btn.style().polish(self.power_btn)
 
+    def _is_ui_visible(self) -> bool:
+        return self.isVisible() and not self.isMinimized()
+
+    def _trim_memory(self) -> None:
+        if self._is_ui_visible():
+            return
+        if (
+            self._ambilight_worker is not None
+            or self._audio_worker is not None
+            or self._sw_engine.is_running
+        ):
+            return
+        try:
+            if hasattr(self, "color_pad"):
+                self.color_pad.release_cache()
+            gc.collect()
+            if os.name == "nt":
+                kernel32 = ctypes.WinDLL("kernel32")
+                psapi = ctypes.WinDLL("psapi")
+                kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+                psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+                psapi.EmptyWorkingSet.restype = wintypes.BOOL
+                psapi.EmptyWorkingSet(kernel32.GetCurrentProcess())
+        except Exception:
+            pass
+
     def _select_nav(self, index: int) -> None:
         self.pages.setCurrentIndex(index)
         for idx, (btn, icon_name, _text_key) in enumerate(self._nav_buttons):
             active = idx == index
             btn.setChecked(active)
             btn.setIcon(make_nav_icon(icon_name, "#ededed" if active else "#8a8a91", 16))
-        if index == 3 and hasattr(self, "audio_device_combo"):
-            self._populate_audio_devices(refresh_devices=False)
+        if index == 2 and hasattr(self, "monitor_combo") and not self._monitors_loaded:
+            self._populate_monitors(preserve_selection=True, force=True)
+        elif index == 3 and hasattr(self, "audio_device_combo") and not self._audio_devices_loaded:
+            self._populate_audio_devices(initial=True, refresh_devices=True)
 
     # ------------------------------------------------------------------ Color Studio & Presets
     def _style_swatches(self, active_rgb: tuple[int, int, int]) -> None:
@@ -1004,7 +1044,7 @@ class MainWindow(QMainWindow):
     def _on_sw_effect_color(self, r: int, g: int, b: int) -> None:
         self._current_rgb = (r, g, b)
         self.ble.set_color(r, g, b)
-        if self.isVisible():
+        if self._is_ui_visible():
             self._refresh_led_bar()
 
     def _apply_effect(self, mode_id: int, clicked_btn: QPushButton) -> None:
@@ -1064,9 +1104,11 @@ class MainWindow(QMainWindow):
             self.sleep_btn.setText(self._t("sleep_start"))
             self.sleep_status_label.setText(self._t("sleep_idle"))
 
-        self._populate_monitors(preserve_selection=True)
+        if self._monitors_loaded:
+            self._populate_monitors(preserve_selection=True, force=False)
         self._populate_zone_combo()
-        self._populate_audio_devices(refresh_devices=False)
+        if self._audio_devices_loaded:
+            self._populate_audio_devices(refresh_devices=False)
         self._populate_audio_mode_combo()
         self._populate_audio_palette_combo()
         self._populate_protocol_combo()
@@ -1103,13 +1145,19 @@ class MainWindow(QMainWindow):
 
     def _refresh_led_bar(self) -> None:
         br = self.slider_brightness.value() if hasattr(self, "slider_brightness") else int(self.cfg.get("brightness", 100))
+        mode_txt = self._current_mode_display()
+        state_key = (self._current_rgb, br, self._power_on, mode_txt)
+        if state_key == self._last_led_bar_state:
+            return
+        self._last_led_bar_state = state_key
         self.led_bar.set_state(self._current_rgb, br, self._power_on)
         r, g, b = self._current_rgb
-        mode_txt = self._current_mode_display()
         self.led_meta_label.setText(f"#{r:02X}{g:02X}{b:02X}  ·  RGB({r}, {g}, {b})  ·  {br}%  ·  {mode_txt}")
 
     # ------------------------------------------------------------------ Combos population
-    def _populate_monitors(self, preserve_selection: bool = True) -> None:
+    def _populate_monitors(self, preserve_selection: bool = True, force: bool = True) -> None:
+        if not force and self._monitors_loaded:
+            return
         prev = self.monitor_combo.currentData() if (preserve_selection and self.monitor_combo.count() > 0) else None
         self.monitor_combo.blockSignals(True)
         self.monitor_combo.clear()
@@ -1119,6 +1167,7 @@ class MainWindow(QMainWindow):
                 self.monitor_combo.addItem(label, m["index"])
         except Exception:
             self.monitor_combo.addItem(self._t("monitor_fallback"), 1)
+        self._monitors_loaded = True
         if prev is not None:
             idx = self.monitor_combo.findData(prev)
             if idx >= 0:
@@ -1198,6 +1247,7 @@ class MainWindow(QMainWindow):
 
         if refresh_devices or not self._cached_loopback_devices:
             self._cached_loopback_devices = list_loopback_devices()
+        self._audio_devices_loaded = True
 
         self.audio_device_combo.blockSignals(True)
         self.audio_device_combo.clear()
@@ -1598,13 +1648,13 @@ class MainWindow(QMainWindow):
             self._reset_ambilight_ui()
 
     def _on_ambilight_fps(self, fps: float) -> None:
-        if self.isVisible() and self._ambilight_worker is not None:
+        if self._is_ui_visible() and self.pages.currentIndex() == 2 and self._ambilight_worker is not None:
             self.amb_fps_label.setText(self._t("live_fps", fps=fps))
 
     def _on_ambilight_color(self, r: int, g: int, b: int) -> None:
         self._current_rgb = (r, g, b)
         self.ble.set_color(r, g, b, raw=True)
-        if self.isVisible():
+        if self._is_ui_visible():
             self._refresh_led_bar()
 
     def _reset_ambilight_defaults(self) -> None:
@@ -1685,6 +1735,10 @@ class MainWindow(QMainWindow):
         target_pid = src.get("pid") if isinstance(src, dict) and src.get("kind") == "pid" else None
         target_exe = src.get("exe", "") if isinstance(src, dict) and src.get("kind") == "pid" else ""
         dev_idx = src.get("index") if isinstance(src, dict) and src.get("kind") == "device" else None
+        if target_pid is None and isinstance(src, dict) and src.get("kind") == "pid" and target_exe:
+            from .audio_sync import _find_root_pid_for_exe
+
+            target_pid = _find_root_pid_for_exe(target_exe)
 
         self._audio_worker = AudioSyncWorker(
             on_color=lambda r, g, b: self.sig_audio_color.emit(r, g, b),
@@ -1741,11 +1795,11 @@ class MainWindow(QMainWindow):
     def _on_audio_color(self, r: int, g: int, b: int) -> None:
         self._current_rgb = (r, g, b)
         self.ble.set_color(r, g, b, raw=True)
-        if self.isVisible():
+        if self._is_ui_visible():
             self._refresh_led_bar()
 
     def _on_audio_bands(self, bass: float, mid: float, treble: float, is_beat: bool) -> None:
-        if not self.isVisible() or self.pages.currentIndex() != 3:
+        if not self._is_ui_visible() or self.pages.currentIndex() != 3:
             return
         self.bar_bass.setValue(int(max(0.0, min(1.0, bass)) * 100))
         self.bar_mid.setValue(int(max(0.0, min(1.0, mid)) * 100))
@@ -1953,7 +2007,16 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ Window & OS lifecycle
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        if self._trim_timer.isActive():
+            self._trim_timer.stop()
         self._refresh_led_bar()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if self._is_ui_visible():
+            self._refresh_led_bar()
+        if hasattr(self, "led_bar"):
+            self.led_bar._sync_anim_timer()
 
     def nativeEvent(self, event_type, message):  # noqa: N802
         if os.name == "nt":
@@ -2006,6 +2069,7 @@ class MainWindow(QMainWindow):
             self._flush_config()
             event.ignore()
             self.hide()
+            self._trim_timer.start()
             self.tray.showMessage(
                 "LotusLamp X",
                 self._t("tray_minimized_msg"),

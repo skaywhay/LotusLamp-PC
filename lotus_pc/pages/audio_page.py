@@ -25,7 +25,7 @@ def build_audio_page(win: MainWindow) -> QWidget:
     src_lbl.setFixedWidth(128)
     win.audio_device_combo = win._configure_combo(RefreshableComboBox())
     win.audio_device_combo.before_popup.connect(
-        lambda: win._populate_audio_devices(refresh_devices=False)
+        lambda: win._populate_audio_devices(refresh_devices=not win._audio_devices_loaded)
     )
     refresh_aud_btn = QPushButton()
     refresh_aud_btn.setObjectName("iconBtn")
@@ -38,7 +38,20 @@ def build_audio_page(win: MainWindow) -> QWidget:
     src_row.addWidget(refresh_aud_btn)
     ctrl_lay.addLayout(src_row)
 
-    win._populate_audio_devices(initial=True, refresh_devices=True)
+    # Defer WASAPI/process enumeration until Music tab is opened or capture starts
+    saved_kind = str(aud_cfg.get("source_kind", "device"))
+    saved_exe = str(aud_cfg.get("target_exe", "") or "")
+    saved_idx = aud_cfg.get("device_index", None)
+    if saved_kind == "pid" and saved_exe:
+        win.audio_device_combo.addItem(
+            win._t("source_window_prefix", label=saved_exe),
+            {"kind": "pid", "pid": None, "exe": saved_exe},
+        )
+    else:
+        win.audio_device_combo.addItem(
+            win._t("source_system_default"),
+            {"kind": "device", "index": saved_idx},
+        )
     win.audio_device_combo.currentIndexChanged.connect(win._on_audio_device_changed)
 
     mode_row = QHBoxLayout()
