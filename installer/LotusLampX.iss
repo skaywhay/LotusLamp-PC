@@ -1,7 +1,7 @@
 ; Inno Setup 6 script for LotusLamp X PC Controller
 #define MyAppName "LotusLamp X"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.0"
+  #define MyAppVersion "1.4.1"
 #endif
 #define MyAppPublisher "LotusLamp X"
 #define MyAppExeName "LotusLampX.exe"
