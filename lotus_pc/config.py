@@ -74,6 +74,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "sensitivity": 1.6,
         "reactivity": 0.65,
         "brightness": 1.0,
+        "min_brightness": 0.12,
         "fixed_brightness": False,
         "source_kind": "device",
         "target_exe": "",

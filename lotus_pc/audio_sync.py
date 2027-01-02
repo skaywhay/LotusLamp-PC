@@ -13,6 +13,8 @@ from typing import Any, Callable
 
 AUDIO_MODES: dict[str, str] = {
     "kick_flash": "Ударный бит (Рекомендуется)",
+    "harmonic": "Гармония / Ноты (Chromagram)",
+    "mood": "Настроение / Тембр (Centroid)",
     "beat_color": "Смена цвета на бит",
     "bass_pulse": "Плавный бас",
     "spectrum": "Спектр RGB (Бас / Средние / Верха)",
@@ -87,6 +89,18 @@ def has_process_capture() -> bool:
         return importlib.util.find_spec("proctap") is not None
     except Exception:
         return False
+
+
+def _lerp_hue(cur: float, target: float, alpha: float) -> float:
+    """Shortest-arc circular interpolation on hue [0..1)."""
+    diff = (target - cur + 0.5) % 1.0 - 0.5
+    return (cur + diff * alpha) % 1.0
+
+
+def _soft_knee(x: float) -> float:
+    """Gentle dynamic range compressor: lifts quiet passages and prevents harsh flat clipping."""
+    v = max(0.0, float(x))
+    return min(1.0, (v / (v + 0.35)) * 1.35)
 
 
 def _palette_rgb(
@@ -339,12 +353,36 @@ def _freq_slice(freqs: Any, lo: float, hi: float, inclusive_hi: bool = False) ->
     return slice(int(idx[0]), int(idx[-1]) + 1)
 
 
+def _build_chroma_matrix(freqs_slice: Any, np_mod: Any) -> Any:
+    """Build (12, N) float32 pitch-class projection matrix mapping FFT bins to musical semitones."""
+    n_bins = int(freqs_slice.size)
+    mat = np_mod.zeros((12, n_bins), dtype=np_mod.float32)
+    if n_bins == 0:
+        return mat
+    for i, f in enumerate(freqs_slice):
+        fv = float(f)
+        if fv <= 20.0:
+            continue
+        midi = 69.0 + 12.0 * math.log2(fv / 440.0)
+        pc = midi % 12.0
+        lo = int(math.floor(pc)) % 12
+        hi = (lo + 1) % 12
+        frac = pc - math.floor(pc)
+        mat[lo, i] += 1.0 - frac
+        mat[hi, i] += frac
+    # Normalize rows so each pitch class has balanced gain across octaves
+    row_sums = mat.sum(axis=1, keepdims=True)
+    row_sums = np_mod.where(row_sums > 1e-6, row_sums, 1.0)
+    mat /= row_sums
+    return mat
+
+
 class AudioDSP:
-    """Fast sliding-FFT audio analyzer with slice views, preallocated buffers, and silence FFT skip."""
+    """Studio-grade sliding-FFT audio analyzer: SuperFlux onset, live BPM, Chromagram, and Centroid."""
 
     FFT_SIZE = 2048
     SILENCE_FALLBACK_SEC = 3.5
-    FLUX_HIST_LEN = 30
+    FLUX_HIST_LEN = 32
 
     def __init__(
         self,
@@ -354,6 +392,7 @@ class AudioDSP:
         sensitivity: float = 1.6,
         reactivity: float = 0.65,
         brightness: float = 1.0,
+        min_brightness: float = 0.12,
         fixed_brightness: bool = False,
         noise_gate: float = 0.0015,
         palette: str = "rainbow",
@@ -369,6 +408,7 @@ class AudioDSP:
         self.sensitivity = max(0.3, min(4.0, float(sensitivity)))
         self.reactivity = max(0.2, min(1.0, float(reactivity)))
         self.brightness = max(0.1, min(1.0, float(brightness)))
+        self.min_brightness = max(0.0, min(0.40, float(min_brightness)))
         self.fixed_brightness = bool(fixed_brightness)
         self.noise_gate = max(0.0005, min(0.02, float(noise_gate)))
         self.palette = palette if palette in AUDIO_PALETTES else "rainbow"
@@ -395,26 +435,53 @@ class AudioDSP:
         self._mid_slice = _freq_slice(freqs, 300.0, 2200.0)
         self._treble_slice = _freq_slice(freqs, 2200.0, 12000.0, inclusive_hi=True)
 
+        # SuperFlux low-band bins (30..300 Hz)
+        self._low_sf_slice = _freq_slice(freqs, 30.0, 300.0)
+        low_len = max(0, (self._low_sf_slice.stop or 0) - (self._low_sf_slice.start or 0))
+        self._prev_low_log = np.zeros(low_len, dtype=np.float32)
+
+        # Chromagram projection (65..2000 Hz -> 12 semitones)
+        self._chroma_slice = _freq_slice(freqs, 65.0, min(2000.0, self.sample_rate * 0.45))
+        self._chroma_mat = _build_chroma_matrix(freqs[self._chroma_slice], np)
+        angles = (2.0 * math.pi * np.arange(12, dtype=np.float32)) / 12.0
+        self._chroma_cos = np.cos(angles).astype(np.float32)
+        self._chroma_sin = np.sin(angles).astype(np.float32)
+
+        # Perceptual log-frequency spectral centroid (40..10000 Hz)
+        cent_hi = min(10000.0, self.sample_rate * 0.45)
+        self._cent_slice = _freq_slice(freqs, 40.0, cent_hi, inclusive_hi=True)
+        cent_freqs = freqs[self._cent_slice]
+        if cent_freqs.size > 0 and cent_hi > 40.0:
+            denom = math.log2(cent_hi / 40.0)
+            self._cent_log_freqs = (np.log2(np.maximum(cent_freqs, 40.0) / 40.0) / denom).astype(np.float32)
+        else:
+            self._cent_log_freqs = np.zeros(0, dtype=np.float32)
+
         # Per-band AGC peaks
         self._peak_sub = 0.005
         self._peak_mid = 0.004
         self._peak_treble = 0.003
 
-        # Beat detector state (fixed circular NumPy buffer -> zero per-chunk allocation)
+        # Beat & tempo detector state
         self._prev_sub = 0.0
         self._prev_treble = 0.0
         self._flux_buf = np.zeros(self.FLUX_HIST_LEN, dtype=np.float32)
         self._flux_idx = 0
         self._flux_count = 0
         self._last_beat_ts = -10.0
+        self._beat_times: deque[float] = deque(maxlen=12)
+        self.bpm: float = 0.0
         self._beat_flash = 0.0
         self._hat_flash = 0.0
         self._silence_since: float | None = None
         self._was_silent = True
 
-        # Color state
+        # Color & musical feature state
         self._hue = 0.0
         self._beat_hue = 0.02
+        self._beat_target_hue = 0.02
+        self._chroma_hue = 0.0
+        self._smooth_centroid = 0.35
         self._smooth_rgb = np.zeros(3, dtype=np.float32)
 
     def update_params(
@@ -423,6 +490,7 @@ class AudioDSP:
         sensitivity: float | None = None,
         reactivity: float | None = None,
         brightness: float | None = None,
+        min_brightness: float | None = None,
         fixed_brightness: bool | None = None,
         noise_gate: float | None = None,
         palette: str | None = None,
@@ -438,6 +506,8 @@ class AudioDSP:
             self.reactivity = max(0.2, min(1.0, float(reactivity)))
         if brightness is not None:
             self.brightness = max(0.1, min(1.0, float(brightness)))
+        if min_brightness is not None:
+            self.min_brightness = max(0.0, min(0.40, float(min_brightness)))
         if fixed_brightness is not None:
             self.fixed_brightness = bool(fixed_brightness)
         if noise_gate is not None:
@@ -467,6 +537,37 @@ class AudioDSP:
             return 0.0
         return math.sqrt(float(np_mod.dot(vals, vals)) / n)
 
+    def _update_bpm(self, now: float) -> None:
+        self._beat_times.append(now)
+        if len(self._beat_times) < 4:
+            return
+        intervals: list[float] = []
+        times = list(self._beat_times)
+        for i in range(1, len(times)):
+            dt = times[i] - times[i - 1]
+            if 0.22 <= dt <= 1.35:
+                bpm = 60.0 / dt
+                while bpm < 70.0:
+                    bpm *= 2.0
+                while bpm > 175.0:
+                    bpm *= 0.5
+                intervals.append(bpm)
+        if len(intervals) >= 3:
+            intervals.sort()
+            med = intervals[len(intervals) // 2]
+            if self.bpm <= 0.0:
+                self.bpm = round(med, 1)
+            else:
+                self.bpm = round(self.bpm * 0.7 + med * 0.3, 1)
+
+    def _apply_floor(self, dyn: float) -> float:
+        """Apply ambient brightness floor and master brightness."""
+        d = min(1.0, max(0.0, float(dyn)))
+        if self.fixed_brightness:
+            return self.brightness
+        floor = self.min_brightness
+        return (floor + (1.0 - floor) * d) * self.brightness
+
     def _finish_output(
         self,
         target: Any,
@@ -477,7 +578,6 @@ class AudioDSP:
         react: float,
         fixed: bool,
     ) -> tuple[int, int, int]:
-        np = self._np
         rising = float(target.max()) > float(self._smooth_rgb.max())
         if in_silence_fallback:
             attack_alpha = 0.08
@@ -522,11 +622,15 @@ class AudioDSP:
         if rms < gate:
             if not self._was_silent:
                 self._ring.fill(0.0)
+                if self._prev_low_log.size > 0:
+                    self._prev_low_log.fill(0.0)
                 self._was_silent = True
             if self._silence_since is None:
                 self._silence_since = now
+            elif (now - self._silence_since) >= 3.0:
+                self.bpm = 0.0
+                self._beat_times.clear()
 
-            # Maintain flux history with zeros so the very first kick after silence triggers sharply
             self._prev_sub = 0.0
             self._prev_treble = 0.0
             self._flux_buf[self._flux_idx] = 0.0
@@ -576,6 +680,7 @@ class AudioDSP:
 
         kick_e = sub_e * 0.8 + bass_e * 0.2
 
+        # Adaptive AGC with gentle soft-knee compression
         decay_agc = 0.988 ** (self.chunk / 512.0)
         self._peak_sub = max(0.002, self._peak_sub * decay_agc, kick_e)
         self._peak_mid = max(0.0018, self._peak_mid * decay_agc, mid_e)
@@ -587,12 +692,30 @@ class AudioDSP:
         mid_norm = mid_e / self._peak_mid
         treble_norm = treble_e / self._peak_treble
 
-        n_bass = min(1.0, max(0.0, kick_norm * sens * 0.72))
-        n_mid = min(1.0, max(0.0, mid_norm * sens * 0.72))
-        n_treble = min(1.0, max(0.0, treble_norm * sens * 0.72))
+        n_bass = _soft_knee(kick_norm * sens * 0.65)
+        n_mid = _soft_knee(mid_norm * sens * 0.65)
+        n_treble = _soft_knee(treble_norm * sens * 0.65)
 
-        flux = max(0.0, kick_norm - self._prev_sub)
+        # Log-compressed SuperFlux onset detection (3-bin frequency max filter suppresses vibrato)
+        sf_low = 0.0
+        if self._prev_low_log.size > 0:
+            cur_log = np.log1p(mag[self._low_sf_slice] * 25.0)
+            prev_log = self._prev_low_log
+            if prev_log.size >= 3:
+                max_prev = prev_log.copy()
+                max_prev[1:-1] = np.maximum(np.maximum(prev_log[:-2], prev_log[1:-1]), prev_log[2:])
+                max_prev[0] = max(float(prev_log[0]), float(prev_log[1]))
+                max_prev[-1] = max(float(prev_log[-2]), float(prev_log[-1]))
+            else:
+                max_prev = prev_log
+            diff_sf = cur_log - max_prev
+            sf_low = float(np.maximum(diff_sf, 0.0).sum()) / float(prev_log.size)
+            self._prev_low_log[:] = cur_log
+
+        scalar_flux = max(0.0, kick_norm - self._prev_sub)
         self._prev_sub = kick_norm
+        flux = sf_low * 0.55 + scalar_flux * 0.65
+
         self._flux_buf[self._flux_idx] = flux
         self._flux_idx = (self._flux_idx + 1) % self.FLUX_HIST_LEN
         if self._flux_count < self.FLUX_HIST_LEN:
@@ -602,21 +725,30 @@ class AudioDSP:
         sens_factor = max(0.55, min(1.35, 1.45 - 0.30 * sens))
         if self._flux_count >= 6:
             arr = self._flux_buf[: self._flux_count]
-            thresh = float(arr.mean() + (1.45 - 0.35 * react) * sens_factor * arr.std())
+            med = float(np.median(arr))
+            thresh = med + (1.35 - 0.35 * react) * sens_factor * float(arr.std())
         else:
-            thresh = 0.08
+            thresh = 0.07
 
         beat_rms_min = max(gate * 1.15, 0.0006)
         if (
             rms >= beat_rms_min
-            and flux > max(thresh, 0.045)
-            and kick_norm > 0.35
+            and flux > max(thresh, 0.042)
+            and kick_norm > 0.34
             and (now - self._last_beat_ts) >= 0.14
         ):
             is_beat = True
             self._last_beat_ts = now
             self._beat_flash = 1.0
-            self._beat_hue = (self._beat_hue + 0.31) % 1.0
+            # Golden-ratio conjugate jump gives maximally contrasting hues on every beat
+            self._beat_target_hue = (self._beat_target_hue + 0.381966) % 1.0
+            self._update_bpm(now)
+        elif (now - self._last_beat_ts) > 4.0 and self.bpm > 0.0:
+            self.bpm = 0.0
+            self._beat_times.clear()
+
+        # Smooth hue glide toward target beat hue (prevents grey midpoints in RGB fade)
+        self._beat_hue = _lerp_hue(self._beat_hue, self._beat_target_hue, 0.55 if is_beat else 0.25)
 
         t_flux = max(0.0, treble_norm - self._prev_treble)
         self._prev_treble = treble_norm
@@ -628,31 +760,71 @@ class AudioDSP:
         if hat_triggered:
             self._hat_flash = 1.0
 
-        step_scale = self.chunk / 512.0
+        # BPM-adaptive flash decay: snappy at high tempo, smooth at slow tempo
+        dt_chunk = self.chunk / float(self.sample_rate)
         if not is_beat:
-            self._beat_flash *= (0.93 - 0.15 * react) ** step_scale
+            if self.bpm > 0.0:
+                beat_period = 60.0 / self.bpm
+                half_life = max(0.06, beat_period * (0.45 - 0.22 * react))
+                self._beat_flash *= 0.5 ** (dt_chunk / half_life)
+            else:
+                step_scale = self.chunk / 512.0
+                self._beat_flash *= (0.93 - 0.15 * react) ** step_scale
         if not hat_triggered:
+            step_scale = self.chunk / 512.0
             self._hat_flash *= (0.86 - 0.12 * react) ** step_scale
 
         level = min(1.0, max(0.0, max(n_bass, n_mid * 0.85, n_treble * 0.75)))
 
-        gamma = 1.7 + 0.7 * react
+        gamma = 1.65 + 0.65 * react
         mode = self.mode
 
         if mode == "kick_flash":
             self._hue = (self._hue + 0.0015 + (0.045 if is_beat else 0.0)) % 1.0
-            val = br if fixed else min(1.0, max(0.0, max(self._beat_flash, n_bass * 0.65) ** gamma)) * br
+            val = self._apply_floor(max(self._beat_flash, n_bass * 0.65) ** gamma)
             r, g, b = _palette_rgb(self.palette, self._hue, val, self.custom_color)
             target = np.array([r, g, b], dtype=np.float32)
 
+        elif mode == "harmonic":
+            # Chromagram pitch-class circular mean drives musical hue; energy/kick drives punch
+            if self._chroma_mat.shape[1] > 0:
+                chroma = self._chroma_mat @ mag[self._chroma_slice]
+                cw = chroma * chroma
+                cx = float(np.dot(cw, self._chroma_cos))
+                cy = float(np.dot(cw, self._chroma_sin))
+                if (cx * cx + cy * cy) > 1e-10:
+                    target_h = (math.atan2(cy, cx) / (2.0 * math.pi)) % 1.0
+                    self._chroma_hue = _lerp_hue(self._chroma_hue, target_h, 0.22 + 0.25 * react)
+            energy = max(self._beat_flash * 0.95, n_bass * 0.75, n_mid * 0.80)
+            val = self._apply_floor(energy ** (gamma * 0.85))
+            r, g, b = _palette_rgb(self.palette, self._chroma_hue, val, self.custom_color)
+            target = np.array([r, g, b], dtype=np.float32)
+
+        elif mode == "mood":
+            # Perceptual spectral centroid maps warm bass -> warm hues, bright timbre -> cool hues
+            if self._cent_log_freqs.size > 0:
+                m_c = mag[self._cent_slice]
+                m_sum = float(m_c.sum())
+                if m_sum > 1e-6:
+                    cent = float(np.dot(m_c, self._cent_log_freqs)) / m_sum
+                    cent = min(1.0, max(0.0, cent))
+                    alpha_c = 0.14 + 0.22 * react
+                    self._smooth_centroid = self._smooth_centroid * (1.0 - alpha_c) + cent * alpha_c
+            # Map centroid [0..1] smoothly across warm (red/orange 0.0) -> cool (cyan/blue 0.62)
+            mood_phase = (self._smooth_centroid * 0.66) % 1.0
+            energy = max(self._beat_flash * 0.90, level * 0.85)
+            val = self._apply_floor(energy ** (gamma * 0.8))
+            r, g, b = _palette_rgb(self.palette, mood_phase, val, self.custom_color)
+            target = np.array([r, g, b], dtype=np.float32)
+
         elif mode == "beat_color":
-            val = br if fixed else min(1.0, max(0.0, max(self._beat_flash, 0.18 + n_bass * 0.75) ** (gamma * 0.85))) * br
+            val = self._apply_floor(max(self._beat_flash, 0.18 + n_bass * 0.75) ** (gamma * 0.85))
             r, g, b = _palette_rgb(self.palette, self._beat_hue, val, self.custom_color)
             target = np.array([r, g, b], dtype=np.float32)
 
         elif mode == "bass_pulse":
             self._hue = (self._hue + 0.002 + n_mid * 0.004) % 1.0
-            val = br if fixed else min(1.0, max(0.0, max(n_bass * 0.92, self._beat_flash * 0.95) ** gamma)) * br
+            val = self._apply_floor(max(n_bass * 0.92, self._beat_flash * 0.95) ** gamma)
             r, g, b = _palette_rgb(self.palette, self._hue, val, self.custom_color)
             target = np.array([r, g, b], dtype=np.float32)
 
@@ -670,14 +842,18 @@ class AudioDSP:
                     r, g, b = _palette_rgb(self.palette, self._hue, br, self.custom_color)
                     target = np.array([r, g, b], dtype=np.float32)
             else:
+                floor_scale = self.min_brightness * 255.0 * br
                 target = target * br
+                if float(target.max()) < floor_scale:
+                    r, g, b = _palette_rgb(self.palette, self._hue, self.min_brightness * br, self.custom_color)
+                    target = np.array([r, g, b], dtype=np.float32)
 
         else:  # club_strobe
             if self._hat_flash > 0.65 and self._beat_flash < 0.45:
-                val = br if fixed else min(1.0, max(0.0, self._hat_flash ** 1.6)) * br
+                val = self._apply_floor(self._hat_flash ** 1.6)
                 target = np.array([150.0 * val, 235.0 * val, 255.0 * val], dtype=np.float32)
             else:
-                val = br if fixed else min(1.0, max(0.0, max(self._beat_flash, n_bass * 0.5) ** (gamma * 1.05))) * br
+                val = self._apply_floor(max(self._beat_flash, n_bass * 0.5) ** (gamma * 1.05))
                 r, g, b = _palette_rgb(self.palette, self._beat_hue, val, self.custom_color)
                 target = np.array([r, g, b], dtype=np.float32)
 
@@ -695,12 +871,14 @@ class AudioSyncWorker(threading.Thread):
         self,
         on_color: Callable[[int, int, int], None],
         on_bands: Callable[[float, float, float, bool], None] | None = None,
+        on_bpm: Callable[[float], None] | None = None,
         on_error: Callable[[str], None] | None = None,
         on_stopped: Callable[[], None] | None = None,
         mode: str = "kick_flash",
         sensitivity: float = 1.6,
         reactivity: float = 0.65,
         brightness: float = 1.0,
+        min_brightness: float = 0.12,
         fixed_brightness: bool = False,
         noise_gate: float = 0.0015,
         palette: str = "rainbow",
@@ -714,6 +892,7 @@ class AudioSyncWorker(threading.Thread):
         super().__init__(name="AudioSyncWorker", daemon=True)
         self._on_color = on_color
         self._on_bands = on_bands
+        self._on_bpm = on_bpm
         self._on_error = on_error
         self._on_stopped = on_stopped
         self._stop_event = threading.Event()
@@ -724,6 +903,7 @@ class AudioSyncWorker(threading.Thread):
         self._sensitivity = max(0.3, min(4.0, float(sensitivity)))
         self._reactivity = max(0.2, min(1.0, float(reactivity)))
         self._brightness = max(0.1, min(1.0, float(brightness)))
+        self._min_brightness = max(0.0, min(0.40, float(min_brightness)))
         self._fixed_brightness = bool(fixed_brightness)
         self._noise_gate = max(0.0005, min(0.02, float(noise_gate)))
         self._palette = palette if palette in AUDIO_PALETTES else "rainbow"
@@ -748,6 +928,7 @@ class AudioSyncWorker(threading.Thread):
         sensitivity: float | None = None,
         reactivity: float | None = None,
         brightness: float | None = None,
+        min_brightness: float | None = None,
         fixed_brightness: bool | None = None,
         noise_gate: float | None = None,
         palette: str | None = None,
@@ -764,6 +945,8 @@ class AudioSyncWorker(threading.Thread):
                 self._reactivity = max(0.2, min(1.0, float(reactivity)))
             if brightness is not None:
                 self._brightness = max(0.1, min(1.0, float(brightness)))
+            if min_brightness is not None:
+                self._min_brightness = max(0.0, min(0.40, float(min_brightness)))
             if fixed_brightness is not None:
                 self._fixed_brightness = bool(fixed_brightness)
             if noise_gate is not None:
@@ -796,6 +979,7 @@ class AudioSyncWorker(threading.Thread):
                 sensitivity=self._sensitivity,
                 reactivity=self._reactivity,
                 brightness=self._brightness,
+                min_brightness=self._min_brightness,
                 fixed_brightness=self._fixed_brightness,
                 noise_gate=self._noise_gate,
                 palette=self._palette,
@@ -815,6 +999,7 @@ class AudioSyncWorker(threading.Thread):
                 sensitivity=self._sensitivity,
                 reactivity=self._reactivity,
                 brightness=self._brightness,
+                min_brightness=self._min_brightness,
                 fixed_brightness=self._fixed_brightness,
                 noise_gate=self._noise_gate,
                 palette=self._palette,
@@ -866,6 +1051,7 @@ class AudioSyncWorker(threading.Thread):
 
         capture = None
         cur_pid = int(target_pid)
+        last_bpm_sent = -1.0
         try:
             capture = proctap.ProcessAudioCapture(pid=cur_pid, on_data=_on_data)
             capture.start()
@@ -953,6 +1139,9 @@ class AudioSyncWorker(threading.Thread):
                     last_emit_ts = now
                     if self._on_bands:
                         self._on_bands(peak_bands[0], peak_bands[1], peak_bands[2], pending_beat)
+                    if self._on_bpm and abs(dsp.bpm - last_bpm_sent) >= 0.5:
+                        last_bpm_sent = dsp.bpm
+                        self._on_bpm(dsp.bpm)
                     self._on_color(*peak_rgb)
                     pending_beat = False
                     peak_lum = -1
@@ -983,7 +1172,6 @@ class AudioSyncWorker(threading.Thread):
         sample_rate = int(loopback["defaultSampleRate"])
         channels = max(1, int(loopback["maxInputChannels"]))
 
-        # Prefer 1024-sample buffers (half the wakeups & FFT calls vs 512, still ~47 Hz at 48 kHz)
         for chunk in (1024, 512):
             try:
                 stream = p.open(
@@ -1004,6 +1192,7 @@ class AudioSyncWorker(threading.Thread):
         pyaudio = _get_pyaudio()
         p: Any = pyaudio.PyAudio()
         stream = None
+        last_bpm_sent = -1.0
         try:
             stream, sample_rate, channels, chunk = self._open_loopback_stream(p)
             dsp = self._make_dsp(sample_rate=sample_rate, chunk=chunk)
@@ -1083,6 +1272,9 @@ class AudioSyncWorker(threading.Thread):
 
                 if self._on_bands:
                     self._on_bands(peak_bands[0], peak_bands[1], peak_bands[2], pending_beat)
+                if self._on_bpm and abs(dsp.bpm - last_bpm_sent) >= 0.5:
+                    last_bpm_sent = dsp.bpm
+                    self._on_bpm(dsp.bpm)
                 self._on_color(*peak_rgb)
 
                 pending_beat = False

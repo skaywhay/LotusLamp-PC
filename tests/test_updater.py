@@ -32,6 +32,10 @@ class TestUpdater(unittest.TestCase):
             self.assertFalse(verify_sha256(p, "0" * 64 + "  LotusLampX-Setup-1.3.1.exe\n", "LotusLampX-Setup-1.3.1.exe"))
             self.assertFalse(verify_sha256(p, sums_txt, "other.exe"))
 
+            # Verify UTF-8 BOM at the beginning of SHA256SUMS.txt is stripped properly
+            bom_sums = "\ufeff" + sums_txt
+            self.assertTrue(verify_sha256(p, bom_sums, "LotusLampX-Setup-1.3.1.exe"))
+
 
 if __name__ == "__main__":
     unittest.main()

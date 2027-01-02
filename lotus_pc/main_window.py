@@ -103,6 +103,7 @@ class MainWindow(QMainWindow):
     sig_ambilight_stopped = Signal()
     sig_audio_color = Signal(int, int, int)
     sig_audio_bands = Signal(float, float, float, bool)
+    sig_audio_bpm = Signal(float)
     sig_audio_stopped = Signal()
     sig_hotkey_power = Signal()
     sig_hotkey_ambilight = Signal()
@@ -216,6 +217,7 @@ class MainWindow(QMainWindow):
         self.sig_ambilight_stopped.connect(self._on_ambilight_stopped)
         self.sig_audio_color.connect(self._on_audio_color)
         self.sig_audio_bands.connect(self._on_audio_bands)
+        self.sig_audio_bpm.connect(self._on_audio_bpm)
         self.sig_audio_stopped.connect(self._on_audio_stopped)
         self.sig_hotkey_power.connect(self._toggle_power)
         self.sig_hotkey_ambilight.connect(self._toggle_ambilight)
@@ -1094,6 +1096,8 @@ class MainWindow(QMainWindow):
         self.audio_btn.setText(self._t("stop_audio" if self._audio_worker is not None else "start_audio"))
         if self._ambilight_worker is None:
             self.amb_fps_label.setText(self._t("live_fps_idle"))
+        if self._audio_worker is None and hasattr(self, "bpm_label"):
+            self.bpm_label.setText(self._t("bpm_idle"))
         self.label_amb_black_off.setText(self._format_black_off(self.slider_amb_black_off.value()))
 
         if self._sleep_timer.is_active:
@@ -1728,6 +1732,7 @@ class MainWindow(QMainWindow):
         sens = self.slider_sens.value() / 100.0
         react = self.slider_react.value() / 100.0
         aud_br = self.slider_aud_br.value() / 100.0
+        aud_min_br = self.slider_aud_min_br.value() / 100.0
         noise_gate = self.slider_noise_gate.value() / 10000.0
         fixed_br = self.chk_aud_fixed_br.isChecked()
         silence_fb = self.chk_aud_silence_fallback.isChecked()
@@ -1743,12 +1748,14 @@ class MainWindow(QMainWindow):
         self._audio_worker = AudioSyncWorker(
             on_color=lambda r, g, b: self.sig_audio_color.emit(r, g, b),
             on_bands=lambda b, m, t, beat: self.sig_audio_bands.emit(b, m, t, beat),
+            on_bpm=lambda bpm: self.sig_audio_bpm.emit(bpm),
             on_error=lambda e: self.sig_error.emit(e, {}),
             on_stopped=lambda: self.sig_audio_stopped.emit(),
             mode=mode,
             sensitivity=sens,
             reactivity=react,
             brightness=aud_br,
+            min_brightness=aud_min_br,
             fixed_brightness=fixed_br,
             noise_gate=noise_gate,
             palette=palette,
@@ -1771,6 +1778,7 @@ class MainWindow(QMainWindow):
         self.bar_mid.setValue(0)
         self.bar_treble.setValue(0)
         self.beat_dot.set_color("#2e2e33")
+        self.bpm_label.setText(self._t("bpm_idle"))
         self.audio_btn.setText(self._t("start_audio"))
         self.audio_btn.setObjectName("primaryBtn")
         self.audio_btn.style().unpolish(self.audio_btn)
@@ -1806,6 +1814,14 @@ class MainWindow(QMainWindow):
         self.bar_treble.setValue(int(max(0.0, min(1.0, treble)) * 100))
         self.beat_dot.set_color("#e5484d" if is_beat else "#2e2e33")
 
+    def _on_audio_bpm(self, bpm: float) -> None:
+        if not self._is_ui_visible() or self.pages.currentIndex() != 3:
+            return
+        if bpm > 0.0:
+            self.bpm_label.setText(self._t("bpm_fmt", bpm=int(round(bpm))))
+        else:
+            self.bpm_label.setText(self._t("bpm_idle"))
+
     def _on_audio_device_changed(self) -> None:
         self._on_audio_params_changed()
         if self._audio_worker is not None:
@@ -1818,6 +1834,7 @@ class MainWindow(QMainWindow):
         sens = self.slider_sens.value() / 100.0
         react = self.slider_react.value() / 100.0
         aud_br = self.slider_aud_br.value() / 100.0
+        aud_min_br = self.slider_aud_min_br.value() / 100.0
         noise_gate = self.slider_noise_gate.value() / 10000.0
         fixed_br = self.chk_aud_fixed_br.isChecked()
         silence_fb = self.chk_aud_silence_fallback.isChecked()
@@ -1831,6 +1848,7 @@ class MainWindow(QMainWindow):
                 sensitivity=sens,
                 reactivity=react,
                 brightness=aud_br,
+                min_brightness=aud_min_br,
                 fixed_brightness=fixed_br,
                 noise_gate=noise_gate,
                 palette=palette,
@@ -1843,6 +1861,7 @@ class MainWindow(QMainWindow):
             "sensitivity": sens,
             "reactivity": react,
             "brightness": aud_br,
+            "min_brightness": aud_min_br,
             "fixed_brightness": fixed_br,
             "source_kind": source_kind,
             "target_exe": target_exe,
@@ -1952,6 +1971,7 @@ class MainWindow(QMainWindow):
     def _on_update_result(self, info: UpdateInfo | None, err: str | None) -> None:
         self.check_update_btn.setEnabled(True)
         if err:
+            self._append_diag("WARN", f"Update check failed: {err}")
             if self._manual_update_check:
                 self._update_state = ("error", str(err), {})
                 self._refresh_update_texts()

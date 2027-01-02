@@ -56,14 +56,15 @@ def is_portable_install() -> bool:
 def parse_sha256sums(text: str) -> dict[str, str]:
     """Parse standard `<sha256>  <filename>` lines into a lowercase filename -> hex digest map."""
     result: dict[str, str] = {}
-    for line in (text or "").splitlines():
-        line = line.strip()
+    cleaned = (text or "").lstrip("\ufeff")
+    for line in cleaned.splitlines():
+        line = line.lstrip("\ufeff").strip()
         if not line or line.startswith("#"):
             continue
         parts = line.split(None, 1)
         if len(parts) != 2:
             continue
-        digest, fname = parts[0].strip().lower(), parts[1].strip().lstrip("*")
+        digest, fname = parts[0].lstrip("\ufeff").strip().lower(), parts[1].strip().lstrip("*")
         if re.fullmatch(r"[0-9a-f]{64}", digest):
             result[Path(fname).name.lower()] = digest
     return result
@@ -85,7 +86,7 @@ def verify_sha256(file_path: Path, checksums_text: str, filename: str) -> bool:
     return h.hexdigest().lower() == expected
 
 
-def check_for_updates_sync(timeout: float = 6.0) -> tuple[UpdateInfo | None, str | None]:
+def check_for_updates_sync(timeout: float = 10.0) -> tuple[UpdateInfo | None, str | None]:
     url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
     req = urllib.request.Request(
         url,
@@ -189,7 +190,7 @@ def download_and_launch_update(
                     headers={"User-Agent": f"LotusLampX/{__version__}"},
                 )
                 with urllib.request.urlopen(sum_req, timeout=15.0) as sresp:
-                    expected_sums_text = sresp.read().decode("utf-8", errors="replace")
+                    expected_sums_text = sresp.read().decode("utf-8-sig", errors="replace")
 
             downloaded = 0
             with urllib.request.urlopen(req, timeout=60.0) as resp, target.open("wb") as out:

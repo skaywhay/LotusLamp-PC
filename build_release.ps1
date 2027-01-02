@@ -96,5 +96,5 @@ foreach ($artifact in @($setupExe, $portableZip)) {
     $name = [System.IO.Path]::GetFileName($artifact)
     $lines += "$h  $name"
 }
-Set-Content -Path $sumsPath -Value ($lines -join "`n") -Encoding UTF8
+[System.IO.File]::WriteAllText($sumsPath, ($lines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Checksums written to $sumsPath"

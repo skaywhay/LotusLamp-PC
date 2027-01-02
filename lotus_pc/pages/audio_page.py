@@ -107,6 +107,15 @@ def build_audio_page(win: MainWindow) -> QWidget:
         win._on_audio_params_changed,
         suffix="%",
     )
+    win.slider_aud_min_br, win.label_aud_min_br = win._make_slider_row(
+        ctrl_lay,
+        "audio_min_brightness",
+        0,
+        40,
+        int(float(aud_cfg.get("min_brightness", 0.12)) * 100),
+        win._on_audio_params_changed,
+        suffix="%",
+    )
 
     # Noise Gate slider (5..200 => 0.0005..0.0200)
     ng_row = QHBoxLayout()
@@ -157,6 +166,9 @@ def build_audio_page(win: MainWindow) -> QWidget:
     an_title.setObjectName("cardTitle")
     head.addWidget(an_title)
     head.addStretch(1)
+    win.bpm_label = QLabel(win._t("bpm_idle"))
+    win.bpm_label.setObjectName("monoMeta")
+    head.addWidget(win.bpm_label, 0, Qt.AlignmentFlag.AlignVCenter)
     win.beat_dot = StatusDot("#2e2e33")
     win.beat_label = win._bind_text(QLabel(), "beat")
     win.beat_label.setObjectName("monoMeta")
