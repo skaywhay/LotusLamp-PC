@@ -143,6 +143,7 @@ class MainWindow(QMainWindow):
             max(0, min(255, int(saved_rgb[1]))),
             max(0, min(255, int(saved_rgb[2]))),
         )
+        self._sw_color_a: tuple[int, int, int] = self._current_rgb
         self._sw_color_b: tuple[int, int, int] = (0, 180, 255)
         aud_custom = self.cfg.get("audio", {}).get("custom_color", [255, 80, 0])
         self._audio_custom_color: tuple[int, int, int] = (
@@ -833,6 +834,9 @@ class MainWindow(QMainWindow):
 
         self._style_swatches(self._current_rgb)
         self._style_user_presets(self._current_rgb)
+        self._sw_color_a = self._current_rgb
+        if hasattr(self, "sw_color_a_btn"):
+            self.sw_color_a_btn.set_rgb(self._sw_color_a)
 
     def _enter_manual_color_mode(self) -> None:
         """Stop all dynamic modes and ensure power state is On for manual color changes."""
@@ -1010,6 +1014,14 @@ class MainWindow(QMainWindow):
         for b, _mk in self._sw_effect_buttons:
             b.setChecked(False)
 
+    def _pick_sw_color_a(self) -> None:
+        initial = QColor(*self._sw_color_a)
+        color = QColorDialog.getColor(initial, self, self._t("color_dialog_title"))
+        if color.isValid():
+            self._sw_color_a = (color.red(), color.green(), color.blue())
+            self.sw_color_a_btn.set_rgb(self._sw_color_a)
+            self._sw_engine.update(color_a=self._sw_color_a)
+
     def _pick_sw_color_b(self) -> None:
         initial = QColor(*self._sw_color_b)
         color = QColorDialog.getColor(initial, self, self._t("color_dialog_title"))
@@ -1038,7 +1050,7 @@ class MainWindow(QMainWindow):
         self._active_sw_mode = mode_key
         self._sw_engine.start(
             mode=mode_key,
-            color_a=self._current_rgb,
+            color_a=self._sw_color_a,
             color_b=self._sw_color_b,
             speed=self.slider_speed.value(),
         )

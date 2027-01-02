@@ -6,7 +6,8 @@ import unittest
 import numpy as np
 
 from lotus_pc.audio_sync import AUDIO_MODE_PRESETS, AUDIO_MODES, AUDIO_PALETTES, AudioDSP
-from lotus_pc.effects_engine import SOFTWARE_EFFECTS, compute_software_effect_frame
+from lotus_pc.effects_engine import SOFTWARE_EFFECTS, compute_software_effect_frame, compute_software_effect_phase
+from lotus_pc.i18n import STRINGS
 
 
 class TestAudioDSPAndEffects(unittest.TestCase):
@@ -252,6 +253,39 @@ class TestAudioDSPAndEffects(unittest.TestCase):
                 for ch in (r, g, b):
                     self.assertGreaterEqual(ch, 0)
                     self.assertLessEqual(ch, 255)
+
+    def test_software_gradient_avoids_grey_midpoint(self) -> None:
+        # Halfway between Red (255,0,0) and Cyan (0,255,255) -> cos(t*0.95) == 0 -> t = pi / (2 * 0.95)
+        t_mid = 3.14159265 / (2.0 * 0.95)
+        r, g, b = compute_software_effect_phase("gradient", t_mid, (255, 0, 0), (0, 255, 255))
+        _h, sat, val = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+        self.assertGreater(sat, 0.85, f"Expected saturated HSV midpoint, got RGB={(r, g, b)}")
+        self.assertGreater(val, 0.85, f"Expected bright HSV midpoint, got RGB={(r, g, b)}")
+
+    def test_software_thunderstorm_has_sky_and_lightning(self) -> None:
+        sky_seen = False
+        lightning_seen = False
+        for i in range(120):
+            r, g, b = compute_software_effect_phase("thunderstorm", i * 0.045, (255, 0, 0), (0, 0, 255))
+            if b > r and max(r, g, b) < 110:
+                sky_seen = True
+            if min(r, g, b) > 200:
+                lightning_seen = True
+        self.assertTrue(sky_seen, "Expected dark stormy sky frames in thunderstorm")
+        self.assertTrue(lightning_seen, "Expected bright lightning strike frames in thunderstorm")
+
+    def test_software_candle_is_warm_blackbody(self) -> None:
+        for i in range(60):
+            r, g, b = compute_software_effect_phase("candle", i * 0.15, (0, 0, 255), (0, 255, 0))
+            self.assertGreaterEqual(r, g, f"Candle must have R >= G, got {(r, g, b)}")
+            self.assertGreaterEqual(g, b, f"Candle must have G >= B, got {(r, g, b)}")
+
+    def test_all_software_effects_localized(self) -> None:
+        self.assertGreaterEqual(len(SOFTWARE_EFFECTS), 10)
+        for mode in SOFTWARE_EFFECTS:
+            key = f"sw_{mode}"
+            self.assertIn(key, STRINGS["ru"], f"Missing RU key {key}")
+            self.assertIn(key, STRINGS["en"], f"Missing EN key {key}")
 
 
 if __name__ == "__main__":

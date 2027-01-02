@@ -23,14 +23,7 @@ if TYPE_CHECKING:
 
 
 def build_effects_page(win: MainWindow) -> QWidget:
-    page = QWidget()
-    layout = QVBoxLayout(page)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(12)
-
-    title = win._bind_text(QLabel(), "page_effects")
-    title.setObjectName("pageTitle")
-    layout.addWidget(title)
+    page, layout = win._make_scroll_page("page_effects")
 
     spd_card, spd_lay = win._make_card("anim_speed")
     win.slider_speed, win.label_speed = win._make_slider_row(
@@ -54,11 +47,19 @@ def build_effects_page(win: MainWindow) -> QWidget:
     sw_head.addWidget(sw_title)
     sw_head.addStretch(1)
 
+    color_a_lbl = win._bind_text(QLabel(), "sw_color_a")
+    color_a_lbl.setObjectName("mutedNote")
+    sw_head.addWidget(color_a_lbl)
+    win.sw_color_a_btn = ColorSwatchButton(win._sw_color_a)
+    win.sw_color_a_btn.setFixedSize(32, 22)
+    win.sw_color_a_btn.clicked.connect(win._pick_sw_color_a)
+    sw_head.addWidget(win.sw_color_a_btn)
+
     color_b_lbl = win._bind_text(QLabel(), "sw_color_b")
     color_b_lbl.setObjectName("mutedNote")
     sw_head.addWidget(color_b_lbl)
     win.sw_color_b_btn = ColorSwatchButton(win._sw_color_b)
-    win.sw_color_b_btn.setFixedSize(36, 22)
+    win.sw_color_b_btn.setFixedSize(32, 22)
     win.sw_color_b_btn.clicked.connect(win._pick_sw_color_b)
     sw_head.addWidget(win.sw_color_b_btn)
     sw_lay.addLayout(sw_head)
@@ -95,6 +96,7 @@ def build_effects_page(win: MainWindow) -> QWidget:
     win._effects_scroll.setWidgetResizable(True)
     win._effects_scroll.setFrameShape(QFrame.Shape.NoFrame)
     win._effects_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    win._effects_scroll.setMinimumHeight(210)
     win._effects_inner = QWidget()
     win._effects_grid = QGridLayout(win._effects_inner)
     win._effects_grid.setContentsMargins(0, 0, 8, 0)
