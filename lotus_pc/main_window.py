@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 
 from .ambilight import CAPTURE_ZONES, AmbilightWorker, list_monitors
 from .audio_sync import (
+    AUDIO_MODE_PRESETS,
     AUDIO_MODES,
     AUDIO_PALETTES,
     AudioSyncWorker,
@@ -1827,6 +1828,42 @@ class MainWindow(QMainWindow):
         if self._audio_worker is not None:
             self._stop_audio()
             self._start_audio()
+
+    def _apply_audio_mode_preset(self) -> None:
+        mode = self.audio_mode_combo.currentData() or "kick_flash"
+        preset = AUDIO_MODE_PRESETS.get(mode)
+        if not preset:
+            return
+        sens_val = int(round(float(preset["sensitivity"]) * 100))
+        react_val = int(round(float(preset["reactivity"]) * 100))
+        min_br_val = int(round(float(preset["min_brightness"]) * 100))
+        pal_key = str(preset.get("palette", "rainbow"))
+        fixed_br = bool(preset.get("fixed_brightness", False))
+
+        widgets = (
+            self.slider_sens,
+            self.slider_react,
+            self.slider_aud_min_br,
+            self.audio_palette_combo,
+            self.chk_aud_fixed_br,
+        )
+        for w in widgets:
+            w.blockSignals(True)
+        try:
+            self.slider_sens.setValue(sens_val)
+            self.label_sens.setText(f"{sens_val}%")
+            self.slider_react.setValue(react_val)
+            self.label_react.setText(f"{react_val}%")
+            self.slider_aud_min_br.setValue(min_br_val)
+            self.label_aud_min_br.setText(f"{min_br_val}%")
+            pal_idx = self.audio_palette_combo.findData(pal_key)
+            if pal_idx >= 0:
+                self.audio_palette_combo.setCurrentIndex(pal_idx)
+            self.chk_aud_fixed_br.setChecked(fixed_br)
+        finally:
+            for w in widgets:
+                w.blockSignals(False)
+        self._on_audio_params_changed()
 
     def _on_audio_params_changed(self) -> None:
         mode = self.audio_mode_combo.currentData() or "kick_flash"

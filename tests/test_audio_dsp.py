@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from lotus_pc.audio_sync import AUDIO_MODES, AUDIO_PALETTES, AudioDSP
+from lotus_pc.audio_sync import AUDIO_MODE_PRESETS, AUDIO_MODES, AUDIO_PALETTES, AudioDSP
 from lotus_pc.effects_engine import SOFTWARE_EFFECTS, compute_software_effect_frame
 
 
@@ -142,6 +142,108 @@ class TestAudioDSPAndEffects(unittest.TestCase):
             self.assertGreaterEqual(lvl, 0.0)
             self.assertLessEqual(lvl, 1.0)
             self.assertEqual(len(bands), 3)
+
+    def test_club_strobe_snare_and_drop_strobe(self) -> None:
+        sr = 48000
+        chunk = 1024
+        dt = chunk / float(sr)
+        t = np.arange(chunk, dtype=np.float32) / sr
+        quiet_pad = (0.015 * np.sin(2.0 * np.pi * 300.0 * t)).astype(np.float32)
+        kick_drop = (0.85 * np.sin(2.0 * np.pi * 65.0 * t)).astype(np.float32)
+        snare_hit = (0.65 * np.sin(2.0 * np.pi * 1500.0 * t)).astype(np.float32)
+
+        dsp = AudioDSP(sample_rate=sr, chunk=chunk, mode="club_strobe", palette="party", reactivity=0.88)
+        now = 0.0
+        # Quiet breakdown builds low slow-energy baseline
+        for _ in range(30):
+            dsp.process_chunk(quiet_pad, now=now)
+            now += dt
+
+        # Sudden heavy kick triggers drop strobe burst (white blinder + party contrast)
+        saw_white_blinder = False
+        for _ in range(8):
+            rgb, _, _, _ = dsp.process_chunk(kick_drop, now=now)
+            now += dt
+            if min(rgb) >= 240:
+                saw_white_blinder = True
+        self.assertTrue(saw_white_blinder, "Expected white blinder frame during club_strobe drop burst")
+
+        # Advance past drop burst & kick decay, then hit a snare backbeat
+        for _ in range(45):
+            dsp.process_chunk(quiet_pad, now=now)
+            now += dt
+        snare_rgb = (0, 0, 0)
+        for _ in range(4):
+            rgb, _, _, _ = dsp.process_chunk(snare_hit, now=now)
+            now += dt
+            if sum(rgb) > sum(snare_rgb):
+                snare_rgb = rgb
+        self.assertGreater(min(snare_rgb), 100, f"Expected warm-white snare blinder, got {snare_rgb}")
+
+    def test_bass_pulse_smoother_than_club_strobe(self) -> None:
+        sr = 48000
+        chunk = 1024
+        dt = chunk / float(sr)
+        t = np.arange(chunk, dtype=np.float32) / sr
+        quiet = (0.01 * np.sin(2.0 * np.pi * 400.0 * t)).astype(np.float32)
+        kick = (0.7 * np.sin(2.0 * np.pi * 65.0 * t)).astype(np.float32)
+
+        dsp_smooth = AudioDSP(sample_rate=sr, chunk=chunk, mode="bass_pulse", reactivity=0.5, min_brightness=0.05)
+        dsp_party = AudioDSP(sample_rate=sr, chunk=chunk, mode="club_strobe", reactivity=0.88, min_brightness=0.05)
+
+        now = 0.0
+        for _ in range(10):
+            dsp_smooth.process_chunk(quiet, now=now)
+            dsp_party.process_chunk(quiet, now=now)
+            now += dt
+
+        rgb_s_prev, _, _, _ = dsp_smooth.process_chunk(quiet, now=now)
+        rgb_p_prev, _, _, _ = dsp_party.process_chunk(quiet, now=now)
+        now += dt
+
+        # Measure peak single-chunk brightness jump across kick impact
+        max_jump_smooth = 0
+        max_jump_party = 0
+        for _ in range(4):
+            rgb_s, _, _, _ = dsp_smooth.process_chunk(kick, now=now)
+            rgb_p, _, _, _ = dsp_party.process_chunk(kick, now=now)
+            max_jump_smooth = max(max_jump_smooth, abs(max(rgb_s) - max(rgb_s_prev)))
+            max_jump_party = max(max_jump_party, abs(max(rgb_p) - max(rgb_p_prev)))
+            rgb_s_prev, rgb_p_prev = rgb_s, rgb_p
+            now += dt
+        self.assertLess(
+            max_jump_smooth,
+            max_jump_party,
+            f"Expected bass_pulse jump ({max_jump_smooth}) < club_strobe jump ({max_jump_party})",
+        )
+
+    def test_spectrum_respects_palette(self) -> None:
+        sr = 48000
+        chunk = 1024
+        t = np.arange(chunk, dtype=np.float32) / sr
+        mid_tone = (0.5 * np.sin(2.0 * np.pi * 1000.0 * t)).astype(np.float32)
+
+        dsp_fire = AudioDSP(sample_rate=sr, chunk=chunk, mode="spectrum", palette="fire", fixed_brightness=True)
+        dsp_ocean = AudioDSP(sample_rate=sr, chunk=chunk, mode="spectrum", palette="ocean", fixed_brightness=True)
+        rgb_fire = rgb_ocean = (0, 0, 0)
+        for i in range(12):
+            rgb_fire, _, _, _ = dsp_fire.process_chunk(mid_tone, now=i * 0.021)
+            rgb_ocean, _, _, _ = dsp_ocean.process_chunk(mid_tone, now=i * 0.021)
+
+        self.assertGreater(rgb_fire[0], rgb_fire[2], f"Expected warm fire spectrum RGB, got {rgb_fire}")
+        self.assertGreater(rgb_ocean[2], rgb_ocean[0], f"Expected cool ocean spectrum RGB, got {rgb_ocean}")
+
+    def test_audio_mode_presets_complete(self) -> None:
+        for mode in AUDIO_MODES:
+            self.assertIn(mode, AUDIO_MODE_PRESETS, f"Missing preset for mode={mode}")
+            preset = AUDIO_MODE_PRESETS[mode]
+            self.assertGreaterEqual(preset["sensitivity"], 0.3)
+            self.assertLessEqual(preset["sensitivity"], 4.0)
+            self.assertGreaterEqual(preset["reactivity"], 0.2)
+            self.assertLessEqual(preset["reactivity"], 1.0)
+            self.assertGreaterEqual(preset["min_brightness"], 0.0)
+            self.assertLessEqual(preset["min_brightness"], 0.40)
+            self.assertIn(preset["palette"], AUDIO_PALETTES)
 
     def test_software_effects_frames_valid_rgb(self) -> None:
         for mode in SOFTWARE_EFFECTS:

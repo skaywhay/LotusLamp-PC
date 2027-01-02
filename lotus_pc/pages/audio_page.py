@@ -61,8 +61,13 @@ def build_audio_page(win: MainWindow) -> QWidget:
     win.audio_mode_combo = win._configure_combo(StudioComboBox())
     win._populate_audio_mode_combo(initial_key=str(aud_cfg.get("mode", "kick_flash")))
     win.audio_mode_combo.currentIndexChanged.connect(win._on_audio_params_changed)
+    win.audio_optimal_btn = win._bind_text(QPushButton(), "btn_audio_optimal")
+    win.audio_optimal_btn.setObjectName("subtleBtn")
+    win._bind_tooltip(win.audio_optimal_btn, "btn_audio_optimal_tip")
+    win.audio_optimal_btn.clicked.connect(win._apply_audio_mode_preset)
     mode_row.addWidget(mode_lbl)
     mode_row.addWidget(win.audio_mode_combo, 1)
+    mode_row.addWidget(win.audio_optimal_btn)
     ctrl_lay.addLayout(mode_row)
 
     pal_row = QHBoxLayout()
